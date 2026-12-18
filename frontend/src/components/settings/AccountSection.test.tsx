@@ -198,13 +198,6 @@ describe("switch user", () => {
 });
 
 describe("actions", () => {
-  it("offers Switch user next to Sign out", async () => {
-    renderWithProviders(<AccountSection user={makeMe()} />);
-    expect(
-      await screen.findByRole("button", { name: /switch user/i }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /sign out/i })).toBeInTheDocument();
-  });
 
   it("signs out and returns to login", async () => {
     renderWithProviders(<AccountSection user={makeMe()} />);

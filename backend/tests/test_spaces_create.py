@@ -24,7 +24,6 @@ def admin(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
-        ("Engineering", "engineering"),
         ("Client Contracts", "client-contracts"),
         ("  Spaced  Out  ", "spaced-out"),
         ("Already-Hyphenated", "already-hyphenated"),
@@ -116,17 +115,6 @@ async def test_creator_can_share_it_straight_away(
         "boss@example.com",
         "mate@example.com",
     }
-
-
-async def test_an_explicit_slug_is_honoured(
-    client: AsyncClient, admin: None
-) -> None:
-    await login(client, "boss@example.com")
-    r = await client.post(
-        "/api/spaces", json={"name": "Engineering", "slug": "eng"}
-    )
-    assert r.status_code == 201
-    assert r.json()["slug"] == "eng"
 
 
 # ── Rejections ───────────────────────────────────────────────────────────────

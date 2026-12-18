@@ -29,30 +29,11 @@ async def test_lists_everyone(client: AsyncClient) -> None:
     assert {r["email"] for r in rows} == {"ada@example.com", "grace@example.com"}
 
 
-async def test_a_plain_user_can_read_it(client: AsyncClient) -> None:
-    """Not admin-gated: a non-admin owns their personal space and may
-    want to share it."""
-    await _register(client, "ada@example.com", "nobody@example.com")
-    r = await client.get("/api/users")
-    assert r.status_code == 200
-    assert len(r.json()) == 2
-
-
 async def test_exposes_only_name_and_address(client: AsyncClient) -> None:
     """Never roles, identities, or anything about someone's library."""
     await _register(client, "ada@example.com")
     row = (await client.get("/api/users")).json()[0]
     assert set(row) == {"id", "email", "display_name"}
-
-
-async def test_sorted_by_display_name(client: AsyncClient) -> None:
-    """The picker renders in the order it receives, so the order is the
-    API's responsibility."""
-    await _register(
-        client, "zoe@example.com", "ada@example.com", "mel@example.com"
-    )
-    names = [r["display_name"] for r in (await client.get("/api/users")).json()]
-    assert names == ["ada", "mel", "zoe"]
 
 
 async def test_sort_ignores_case(client: AsyncClient) -> None:

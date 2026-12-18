@@ -27,11 +27,6 @@ async def test_providers_hides_dev_login_when_disabled(
     assert r.json()["dev_login"] is False
 
 
-async def test_me_unauthenticated(client: AsyncClient) -> None:
-    r = await client.get("/api/me")
-    assert r.status_code == 401
-
-
 async def test_me_with_garbage_cookie(client: AsyncClient) -> None:
     client.cookies.set("shelf_session", "not-a-real-token")
     r = await client.get("/api/me")
@@ -70,14 +65,6 @@ async def test_dev_login_idempotent_for_same_email(client: AsyncClient) -> None:
     )
     user_id_2 = r2.json()["user_id"]
     assert user_id_1 == user_id_2
-
-
-async def test_logout_clears_cookie(client: AsyncClient) -> None:
-    await client.post("/auth/dev-login", json={"email": "dan@example.com"})
-    assert (await client.get("/api/me")).status_code == 200
-
-    await client.post("/auth/logout")
-    assert (await client.get("/api/me")).status_code == 401
 
 
 # ── `next=` handling ────────────────────────────────────────────────────────

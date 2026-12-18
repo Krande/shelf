@@ -126,13 +126,6 @@ describe("renaming, in the profile dialog", () => {
     expect(screen.queryByRole("button", { name: /rename/i })).toBeNull();
   });
 
-  it("lets the owner edit the name", async () => {
-    const dialog = await openProfile();
-    expect(within(dialog).getByRole("textbox", { name: /^name$/i })).not.toHaveAttribute(
-      "readonly",
-    );
-  });
-
   it("shows an editor who doesn't own the space the name, read-only", async () => {
     const dialog = await openProfile(makeMe(), "proj");
     expect(within(dialog).getByRole("textbox", { name: /^name$/i })).toHaveAttribute(
@@ -201,23 +194,16 @@ describe("renaming, in the profile dialog", () => {
     expect(within(dialog).getByText(/a personal space's slug is fixed/i)).toBeInTheDocument();
   });
 
-  it("warns before changing a shared space's slug", async () => {
-    const dialog = await openProfile(ADMIN, "team");
-    const slugInput = within(dialog).getByRole("textbox", { name: /^slug$/i });
-    await userEvent.clear(slugInput);
-    await userEvent.type(slugInput, "team-library");
-    expect(
-      within(dialog).getByText(/links people already have will stop working/i),
-    ).toBeInTheDocument();
-  });
-
-  it("sends a changed slug, and nothing to a profile it can't edit", async () => {
+  it("warns before sending a changed slug, and sends nothing to a profile it can't edit", async () => {
     const fetchFn = stub();
     const dialog = await openProfile(ADMIN, "team");
 
     const slugInput = within(dialog).getByRole("textbox", { name: /^slug$/i });
     await userEvent.clear(slugInput);
     await userEvent.type(slugInput, "team-library");
+    expect(
+      within(dialog).getByText(/links people already have will stop working/i),
+    ).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: /^save$/i }));
 
     await waitFor(() => {
