@@ -30,7 +30,7 @@ spec:
           image: "{{ required "image.repository is required" .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["alembic", "upgrade", "head"]
-          {{- include "shelf.containerEnv" . | nindent 10 }}
+          {{- include "shelf.containerEnv" (dict "root" . "component" "migration") | nindent 10 }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
 {{- end }}

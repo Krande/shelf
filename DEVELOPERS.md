@@ -291,6 +291,72 @@ frame doesn't work with providers that forbid being framed themselves. The
 setting decides who may frame shelf, not whether a session reaches the frame.
 In the Helm chart the same list is `frameAncestors`.
 
+### Issue reporting
+
+Shelf can post its own failures as issues on a GitHub or Forgejo
+repository. It is off until an admin turns it on under **Settings → Issue
+reporting**, which sets the forge, the repository (`owner/name`) and, for
+Forgejo, the base URL. The token is not a panel setting. It comes from the
+API's environment and is never stored in the database or shown back:
+
+```
+# A token that can read the repository and write issues and labels:
+# fine-grained "Issues: read and write" on GitHub, or write:issue +
+# read:repository on Forgejo, from an account with triage/write access.
+SHELF_ISSUE_REPORT_TOKEN=...          # ISSUE_REPORT_TOKEN is accepted too
+# Forgejo only: the hosts its base URL may name. The URL is set in the
+# panel and the token goes wherever it points, so the operator decides
+# where that can be. https only. Not needed for GitHub (api.github.com).
+SHELF_ISSUE_REPORT_ALLOWED_HOSTS='["git.example.com"]'
+# Optional: cap on new issues per rolling hour (default 5), minimum time
+# between comments on one issue (default 3600 s).
+SHELF_ISSUE_REPORT_MAX_NEW_PER_HOUR=5
+SHELF_ISSUE_REPORT_COMMENT_INTERVAL_SECONDS=3600
+```
+
+**Test access** checks that the token can read the repository, open issues
+and create labels, and posts nothing.
+
+Two kinds of failure are reported: an unhandled exception in a request (a
+500), and a worker job given up after its last retry. Every failed attempt
+at a job is counted and shown on the issue. An attempt that is retried and
+then succeeds opens nothing. Each failure is reduced to a fingerprint built
+from its exception type, shelf's frames, the route template or job kind,
+and its message with ids, numbers, timestamps, UUIDs, hex and paths blanked
+out. The first occurrence of a fingerprint opens an issue labelled
+`failure-fp:<hash>`. Later occurrences add a comment with the count, at
+most once per interval, and reopen the issue if it was closed. New issues
+are capped per hour across all fingerprints. Fingerprints held back by the
+cap stay queued.
+
+Reports are scrubbed before they are stored. Tokens, credentials, cookies,
+auth headers and the instance's own secrets are removed. SQL parameters
+and pydantic `input_value`s are dropped, and no local variables are ever
+included. E-mails, quoted values, paths and file names are replaced by
+`<kind:hash>`. For a job, the API also checks the report against the job's
+document: its file name and metadata (title, authors, ...) are struck
+wherever they appear, and so is any run of four or more words that also
+occurs in its text (the first two million characters of it). The log records each hash next to the value it stands
+for (`failure report <fp>: <hash> stands for ...`), so you can look up what
+a public issue refers to. A request failure has no document to check
+against. Its message is scrubbed by pattern only, so user text that it
+holds unquoted can still get through. Prefer a private repository if that
+matters to you.
+
+Reporting never holds up the failing request or job. If failures arrive faster than they can be queued, captures beyond 50 in flight are dropped and the drops are logged. Failures are queued
+in the database (`failure_fingerprints`), and a background loop in the API
+posts them, one poster per cluster under a Postgres advisory lock,
+retrying with backoff. The panel lists recent posts and their errors.
+Workers never talk to the tracker. On the SQL backend they write the queue
+row themselves; on the HTTP backend (`SHELF_WORKER_BACKEND=api`) they send
+it to `POST /api/v1/worker/failures` with their worker token. In both
+cases the report is scrubbed in full by the code that writes the row.
+
+Only the API needs the token. In the Helm chart, set
+`issueReporting.tokenSecret.name` (and `.key`, default `token`) to a Secret
+of its own. The chart mounts it into the API pods only, not the workers or
+the migration Job. `issueReporting.allowedHosts` sets the Forgejo allow-list.
+
 ## OIDC / SSO
 
 Providers are a JSON list and none is special-cased — Authentik, Keycloak, Entra ID, Google, or anything else OIDC-compliant. Endpoints come from `{issuer}/.well-known/openid-configuration`.

@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from .frame_ancestors import parse_sources, validate_sources
@@ -160,6 +160,37 @@ class Settings(BaseSettings):
     # a given run — useful when an OCR job fails and you want to know
     # if the running pod matches the version where the bug was fixed.
     image_tag: str = "dev"
+
+    # ── Issue reporting (see services/issue_reporting.py) ────────────────
+    # Switched on, and pointed at a tracker, in the admin panel. The token
+    # is deliberately *not* a panel setting: it lives only in the
+    # environment (a Kubernetes secret, say), is never stored in the
+    # database and is never sent back to a browser. Unset, the panel can
+    # be configured but nothing is ever posted.
+    #   SHELF_ISSUE_REPORT_TOKEN=...   (ISSUE_REPORT_TOKEN is accepted too)
+    issue_report_token: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices(
+            "SHELF_ISSUE_REPORT_TOKEN", "ISSUE_REPORT_TOKEN"
+        ),
+    )
+    # Hosts a Forgejo base URL set in the panel may name. The token is
+    # sent to whatever the base URL says, so without this an admin
+    # session — or whoever has hijacked one — could point it at a host
+    # of their own and collect the token. GitHub always means
+    # api.github.com and needs no entry. Empty: Forgejo is unavailable.
+    #   SHELF_ISSUE_REPORT_ALLOWED_HOSTS='["git.example.com"]'
+    issue_report_allowed_hosts: list[str] = Field(default_factory=list)
+    # At most this many *new* issues are opened per rolling hour, across
+    # every fingerprint, so a crash loop with a changing cause cannot
+    # flood the tracker. What is held back stays queued and goes out
+    # once the window allows.
+    issue_report_max_new_per_hour: int = 5
+    # A fingerprint that keeps failing comments on its issue at most
+    # this often; occurrences in between are counted into the next one.
+    issue_report_comment_interval_seconds: int = 3600
+    # How often the API's background poster looks for something to send.
+    issue_report_poll_seconds: float = 30.0
 
 
 settings = Settings()

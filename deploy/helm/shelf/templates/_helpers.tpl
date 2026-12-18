@@ -35,27 +35,50 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 .Values.extraEnv. The nats.url value flows in through `env` so it's
 visible without a Secret round-trip; secrets remain reserved for
 credentials. */}}
+{{/*
+Environment for a shelf container. Called with a dict:
+  include "shelf.containerEnv" (dict "root" . "component" "api")
+`component` decides what only one kind of pod gets: the issue-reporting
+token goes to the API alone — workers queue failures without it, and
+nothing else needs a key to the issue tracker.
+*/}}
 {{- define "shelf.containerEnv" -}}
-{{- if .Values.existingSecretName }}
+{{- $root := .root -}}
+{{- $v := $root.Values -}}
+{{- $ir := $v.issueReporting | default dict -}}
+{{- $irToken := and (eq .component "api") ($ir.tokenSecret | default dict).name -}}
+{{- $irHosts := and (eq .component "api") $ir.allowedHosts -}}
+{{- if $v.existingSecretName }}
 envFrom:
   - secretRef:
-      name: {{ .Values.existingSecretName }}
+      name: {{ $v.existingSecretName }}
 {{- end }}
-{{- if or .Values.nats.url .Values.gotenberg.enabled .Values.frameAncestors .Values.extraEnv }}
+{{- if or $v.nats.url $v.gotenberg.enabled $v.frameAncestors $v.extraEnv $irToken $irHosts }}
 env:
-{{- if .Values.nats.url }}
+{{- if $v.nats.url }}
   - name: SHELF_NATS_URL
-    value: {{ .Values.nats.url | quote }}
+    value: {{ $v.nats.url | quote }}
 {{- end }}
-{{- if .Values.gotenberg.enabled }}
+{{- if $v.gotenberg.enabled }}
   - name: SHELF_GOTENBERG_URL
-    value: "http://{{ include "shelf.fullname" . }}-gotenberg:3000"
+    value: "http://{{ include "shelf.fullname" $root }}-gotenberg:3000"
 {{- end }}
-{{- if .Values.frameAncestors }}
+{{- if $v.frameAncestors }}
   - name: SHELF_FRAME_ANCESTORS
-    value: {{ if kindIs "string" .Values.frameAncestors }}{{ .Values.frameAncestors | quote }}{{ else }}{{ .Values.frameAncestors | toJson | quote }}{{ end }}
+    value: {{ if kindIs "string" $v.frameAncestors }}{{ $v.frameAncestors | quote }}{{ else }}{{ $v.frameAncestors | toJson | quote }}{{ end }}
 {{- end }}
-{{- with .Values.extraEnv }}
+{{- if $irToken }}
+  - name: SHELF_ISSUE_REPORT_TOKEN
+    valueFrom:
+      secretKeyRef:
+        name: {{ $ir.tokenSecret.name }}
+        key: {{ $ir.tokenSecret.key | default "token" }}
+{{- end }}
+{{- if $irHosts }}
+  - name: SHELF_ISSUE_REPORT_ALLOWED_HOSTS
+    value: {{ $ir.allowedHosts | toJson | quote }}
+{{- end }}
+{{- with $v.extraEnv }}
 {{- toYaml . | nindent 2 }}
 {{- end }}
 {{- end }}
