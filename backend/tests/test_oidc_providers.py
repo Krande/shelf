@@ -3,15 +3,16 @@
 Shelf shouldn't be tuned for one identity provider. The two places it
 could have drifted that way are the subject claim and the `prompt` sent
 when linking a second account: both are per-provider config with a
-standards-compliant default, and both are exercised here against a
-provider that takes the defaults and one that doesn't.
+standards-compliant default. The prompt is exercised here against a
+provider that takes the defaults and one that doesn't; reading the
+subject claim is covered in test_subject_claim.
 """
 
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from shelf.auth.oidc import claims_to_subject, provider_config
+from shelf.auth.oidc import provider_config
 from shelf.config import OIDCProvider, settings
 from shelf.main import app
 
@@ -50,20 +51,6 @@ def test_defaults_need_no_configuration(providers: None) -> None:
     assert p is not None
     assert p.subject_claim == "sub"
     assert p.link_prompt == "select_account"
-
-
-def test_subject_claim_is_per_provider(providers: None) -> None:
-    claims = {"sub": "pairwise", "oid": "tenant-stable"}
-    # The one on defaults reads `sub` even though `oid` is present…
-    assert claims_to_subject(claims, "authentik") == "pairwise"
-    # …and only the one configured for it reads `oid`.
-    assert claims_to_subject(claims, "entra") == "tenant-stable"
-
-
-def test_a_provider_without_the_configured_claim_still_works(
-    providers: None,
-) -> None:
-    assert claims_to_subject({"sub": "only-sub"}, "entra") == "only-sub"
 
 
 # ── The link prompt ──────────────────────────────────────────────────────────

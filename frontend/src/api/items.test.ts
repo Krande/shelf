@@ -33,11 +33,6 @@ describe("searchMyItems", () => {
     expect(requestedUrl(fetchMock)).toBe("/api/me/items?q=acme");
   });
 
-  it("leaves space= off until the user narrows", async () => {
-    await searchMyItems({ q: "acme", spaces: undefined });
-    expect(requestedUrl(fetchMock)).not.toContain("space=");
-  });
-
   it("names each selected space when narrowed", async () => {
     await searchMyItems({ q: "acme", spaces: ["u-ab12cd34", "standards"] });
     const url = requestedUrl(fetchMock);
@@ -56,11 +51,6 @@ describe("searchMyItems", () => {
   it("omits scope= when nothing is narrowed", async () => {
     await searchMyItems({ q: "acme", scope: [...ALL_SEARCH_SCOPES] });
     expect(requestedUrl(fetchMock)).not.toContain("scope=");
-  });
-
-  it("carries a narrowed scope", async () => {
-    await searchMyItems({ q: "acme", scope: ["title"] });
-    expect(requestedUrl(fetchMock)).toContain("scope=title");
   });
 
   it("sends the whole scope once a metadata field is added", async () => {

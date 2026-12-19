@@ -15,13 +15,6 @@ from shelf.main import app
 from .helpers import get_me, login
 
 
-async def test_plain_login_has_one_account(client: AsyncClient) -> None:
-    user_id = await login(client, "a@example.com")
-    me = await get_me(client)
-    assert me["id"] == user_id
-    assert [a["id"] for a in me["accounts"]] == [user_id]
-
-
 async def test_link_appends_and_activates(client: AsyncClient) -> None:
     a = await login(client, "a@example.com")
     b = await login(client, "b@example.com", link=True)

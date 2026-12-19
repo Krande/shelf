@@ -41,18 +41,21 @@ def test_reads_the_configured_claim(providers: None) -> None:
     assert claims_to_subject(claims, "entra") == "tenant-stable"
 
 
-def test_falls_back_to_sub_when_the_claim_is_missing(providers: None) -> None:
-    """A provider that only sometimes emits the richer claim should not
-    lock those users out."""
-    assert claims_to_subject({"sub": "only-sub"}, "entra") == "only-sub"
-
-
-def test_ignores_a_non_string_claim(providers: None) -> None:
-    assert claims_to_subject({"oid": 42, "sub": "fallback"}, "entra") == "fallback"
-
-
-def test_ignores_an_empty_claim(providers: None) -> None:
-    assert claims_to_subject({"oid": "", "sub": "fallback"}, "entra") == "fallback"
+@pytest.mark.parametrize(
+    "claims",
+    [
+        # A provider that only sometimes emits the richer claim should
+        # not lock those users out.
+        {"sub": "fallback"},
+        {"oid": 42, "sub": "fallback"},
+        {"oid": "", "sub": "fallback"},
+    ],
+    ids=["missing", "non-string", "empty"],
+)
+def test_falls_back_to_sub_without_a_usable_claim(
+    providers: None, claims: dict[str, object]
+) -> None:
+    assert claims_to_subject(claims, "entra") == "fallback"
 
 
 def test_no_usable_claim(providers: None) -> None:
@@ -65,7 +68,3 @@ def test_unknown_provider_uses_sub(providers: None) -> None:
     reading `sub` is the safe default rather than raising."""
     assert claims_to_subject({"sub": "s"}, "not-configured") == "s"
     assert provider_config("not-configured") is None
-
-
-def test_default_is_sub_without_config() -> None:
-    assert _provider("anything").subject_claim == "sub"

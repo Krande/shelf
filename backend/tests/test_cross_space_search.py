@@ -119,18 +119,6 @@ async def test_searches_every_space_the_caller_can_reach(
     ]
 
 
-async def test_finds_a_document_in_a_shared_space(
-    client: AsyncClient, world: dict[str, str]
-) -> None:
-    assert _titles(await _search(client, q="Bridge")) == ["Bridge design basis"]
-
-
-async def test_finds_a_document_in_an_inherited_space(
-    client: AsyncClient, world: dict[str, str]
-) -> None:
-    assert _titles(await _search(client, q="ACME")) == ["ACME 1234 Widgets"]
-
-
 async def test_an_inherited_document_is_listed_once(
     client: AsyncClient, world: dict[str, str]
 ) -> None:

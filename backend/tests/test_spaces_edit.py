@@ -42,18 +42,6 @@ async def shared(
 # ── The owner ────────────────────────────────────────────────────────────────
 
 
-async def test_the_owner_can_rename(
-    client: AsyncClient, shared: tuple[str, str]
-) -> None:
-    _admin, slug = shared
-    r = await client.patch(
-        f"/api/spaces/{slug}", json={"name": "Company Standards"}
-    )
-    assert r.status_code == 200, r.text
-    assert r.json()["name"] == "Company Standards"
-    assert r.json()["slug"] == slug
-
-
 async def test_changing_the_slug_moves_the_space(
     client: AsyncClient, shared: tuple[str, str]
 ) -> None:
@@ -117,12 +105,13 @@ async def test_a_taken_slug_conflicts(
     assert "already exists" in r.json()["detail"]
 
 
-@pytest.mark.parametrize("bad", ["Not A Slug", "-leading", "trailing-", "wi th"])
 async def test_a_malformed_slug_is_rejected(
-    client: AsyncClient, shared: tuple[str, str], bad: str
+    client: AsyncClient, shared: tuple[str, str]
 ) -> None:
+    """Renames share their slug check with creation; the full table of
+    refused slugs is in test_spaces_create."""
     _admin, slug = shared
-    r = await client.patch(f"/api/spaces/{slug}", json={"slug": bad})
+    r = await client.patch(f"/api/spaces/{slug}", json={"slug": "Not A Slug"})
     assert r.status_code == 400
 
 
@@ -191,6 +180,7 @@ async def test_an_admin_cannot_rename_someone_elses_personal_space(
 async def test_an_admin_can_rename_a_shared_space_they_do_not_own(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The whole basis for the exception: a label change is not a way in."""
     monkeypatch.setattr(settings, "admin_emails", ["admin@example.com"])
     admin_id = await login(client, "admin@example.com")
 
@@ -204,6 +194,10 @@ async def test_an_admin_can_rename_a_shared_space_they_do_not_own(
             await client.post("/api/spaces", json={"name": "Theirs", "slug": "theirs"})
         ).json()["slug"]
     )
+    await client.post(
+        f"/api/spaces/{slug}/items",
+        json={"item_type": "report", "data": {"title": "Confidential"}},
+    )
 
     await client.post("/auth/switch", json={"user_id": admin_id})
     r = await client.patch(
@@ -216,40 +210,17 @@ async def test_an_admin_can_rename_a_shared_space_they_do_not_own(
     assert r.json()["role"] is None
     assert boss_id != admin_id
 
-
-async def test_renaming_grants_the_admin_no_access(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The whole basis for the exception: a label change is not a way in."""
-    monkeypatch.setattr(settings, "admin_emails", ["admin@example.com"])
-    admin_id = await login(client, "admin@example.com")
-    monkeypatch.setattr(
-        settings, "admin_emails", ["admin@example.com", "boss@example.com"]
-    )
-    await login(client, "boss@example.com", link=True)
-    slug = str(
-        (
-            await client.post("/api/spaces", json={"name": "Theirs", "slug": "theirs"})
-        ).json()["slug"]
-    )
-    await client.post(
-        f"/api/spaces/{slug}/items",
-        json={"item_type": "report", "data": {"title": "Confidential"}},
-    )
-
-    await client.post("/auth/switch", json={"user_id": admin_id})
-    assert (await client.patch(f"/api/spaces/{slug}", json={"name": "X"})).status_code == 200
     # Still cannot read it, list its members, or add to it.
-    assert (await client.get(f"/api/spaces/{slug}/items")).status_code == 404
-    assert (await client.get(f"/api/spaces/{slug}/members")).status_code in (403, 404)
+    assert (await client.get("/api/spaces/fixed/items")).status_code == 404
+    assert (await client.get("/api/spaces/fixed/members")).status_code in (403, 404)
     assert (
         await client.post(
-            f"/api/spaces/{slug}/items", json={"item_type": "report", "data": {}}
+            "/api/spaces/fixed/items", json={"item_type": "report", "data": {}}
         )
     ).status_code == 404
     # And it is absent from their own space listing.
     slugs = {s["slug"] for s in (await client.get("/api/me/spaces")).json()}
-    assert slug not in slugs
+    assert "fixed" not in slugs
 
 
 # ── Everyone else ────────────────────────────────────────────────────────────

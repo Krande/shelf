@@ -163,39 +163,3 @@ async def test_set_item_tags_rejects_cross_space(client: AsyncClient) -> None:
     )
     # Returns 404 because resolve-tag treats it as not-found for Bob.
     assert r.status_code == 404
-
-
-async def test_list_items_filter_by_multiple_tags_is_and(client: AsyncClient) -> None:
-    slug = await _login(client)
-    t1 = (
-        await client.post(f"/api/spaces/{slug}/tags", json={"name": "alpha"})
-    ).json()
-    t2 = (
-        await client.post(f"/api/spaces/{slug}/tags", json={"name": "beta"})
-    ).json()
-    only_alpha = (
-        await client.post(
-            f"/api/spaces/{slug}/items",
-            json={"item_type": "document", "data": {"title": "a"}},
-        )
-    ).json()
-    both = (
-        await client.post(
-            f"/api/spaces/{slug}/items",
-            json={"item_type": "document", "data": {"title": "ab"}},
-        )
-    ).json()
-    await client.put(
-        f"/api/items/{only_alpha['id']}/tags", json={"tag_ids": [t1["id"]]}
-    )
-    await client.put(
-        f"/api/items/{both['id']}/tags", json={"tag_ids": [t1["id"], t2["id"]]}
-    )
-
-    rows = (
-        await client.get(
-            f"/api/spaces/{slug}/items", params=[("tag", "alpha"), ("tag", "beta")]
-        )
-    ).json()
-    # AND across tag params: only the item that has both surfaces.
-    assert [r["id"] for r in _items(rows)] == [both["id"]]

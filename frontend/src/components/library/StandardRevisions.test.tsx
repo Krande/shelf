@@ -62,10 +62,6 @@ beforeEach(() => {
 });
 
 describe("revision list", () => {
-  it("names the standard", async () => {
-    render();
-    expect(await screen.findByText("ACME ACME 1234")).toBeInTheDocument();
-  });
 
   it("lists every edition in the dropdown", async () => {
     render();

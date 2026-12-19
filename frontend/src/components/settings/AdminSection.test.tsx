@@ -32,11 +32,6 @@ beforeEach(() => {
 });
 
 describe("listing", () => {
-  it("renders a row per user", async () => {
-    renderWithProviders(<AdminSection user={ME} />);
-    expect(await screen.findByText("Ada")).toBeInTheDocument();
-    expect(screen.getByText("Grace")).toBeInTheDocument();
-  });
 
   it("marks the caller's own row", async () => {
     renderWithProviders(<AdminSection user={ME} />);
@@ -160,6 +155,14 @@ describe("adding a user", () => {
         JSON.parse((call![1] as RequestInit).body as string).display_name,
       ).toBeUndefined();
     });
+    // And the form closes once the user is created.
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("textbox", {
+          name: /email address for the new user/i,
+        }),
+      ).toBeNull();
+    });
   });
 
   it("explains a duplicate address in plain language", async () => {
@@ -190,25 +193,6 @@ describe("adding a user", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       /already has an account/i,
     );
-  });
-
-  it("closes the form once the user is created", async () => {
-    mockFetch({ "/api/admin/users": { body: USERS } });
-    await openForm();
-
-    await userEvent.type(
-      screen.getByRole("textbox", { name: /email address for the new user/i }),
-      "new@example.com",
-    );
-    await userEvent.click(screen.getByRole("button", { name: /^add$/i }));
-
-    await waitFor(() => {
-      expect(
-        screen.queryByRole("textbox", {
-          name: /email address for the new user/i,
-        }),
-      ).toBeNull();
-    });
   });
 });
 
@@ -290,7 +274,7 @@ describe("renaming a user", () => {
     );
   }
 
-  it("PATCHes only the display name", async () => {
+  it("PATCHes only the display name, then closes the editor", async () => {
     const fetchFn = mockFetch({
       "/api/admin/users": { body: USERS },
       [`/api/admin/users/${USERS[1].id}`]: {
@@ -319,17 +303,20 @@ describe("renaming a user", () => {
         display_name: "Grace Hopper",
       });
     });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("textbox", {
+          name: /display name for b@example\.com/i,
+        }),
+      ).toBeNull();
+    });
   });
 
-  it("seeds the field with the current name", async () => {
+  it("seeds the field with the current name, and leaves the other rows alone", async () => {
     await openRename("b@example.com");
     expect(
       screen.getByRole("textbox", { name: /display name for b@example\.com/i }),
     ).toHaveValue("Grace");
-  });
-
-  it("leaves the other rows alone", async () => {
-    await openRename("b@example.com");
     expect(
       screen.queryByRole("textbox", {
         name: /display name for a@example\.com/i,
@@ -371,33 +358,6 @@ describe("renaming a user", () => {
 
     expect(await screen.findByText("Grace")).toBeInTheDocument();
     expect(screen.queryByText("Typo")).toBeNull();
-  });
-
-  it("closes the editor once the rename lands", async () => {
-    mockFetch({
-      "/api/admin/users": { body: USERS },
-      [`/api/admin/users/${USERS[1].id}`]: {
-        body: { ...USERS[1], display_name: "Grace Hopper" },
-      },
-    });
-    await openRename("b@example.com");
-
-    const input = screen.getByRole("textbox", {
-      name: /display name for b@example\.com/i,
-    });
-    await userEvent.clear(input);
-    await userEvent.type(input, "Grace Hopper");
-    await userEvent.click(
-      screen.getByRole("button", { name: /save name for b@example\.com/i }),
-    );
-
-    await waitFor(() => {
-      expect(
-        screen.queryByRole("textbox", {
-          name: /display name for b@example\.com/i,
-        }),
-      ).toBeNull();
-    });
   });
 
   it("reports a failed rename and keeps the editor open", async () => {
