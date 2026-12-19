@@ -22,6 +22,7 @@ import logging
 import os
 import signal
 import sys
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -267,6 +268,10 @@ async def _run() -> None:
     )
 
     await queue_svc.close()
+    # Let failure reports still being written reach the database.
+    from ..services import issue_reporting
+
+    await issue_reporting.drain()
 
 
 async def _consume_loop(
@@ -322,6 +327,9 @@ async def _process(
             attachment_id,
             delivered,
         )
+        _report_failure(
+            name, attachment_id, terminal=delivered >= MAX_DELIVERIES
+        )
         if delivered >= MAX_DELIVERIES:
             try:
                 await terminal(attachment_id)
@@ -334,6 +342,59 @@ async def _process(
             await msg.ack()  # type: ignore[attr-defined]
         else:
             await msg.nak(delay=10)  # type: ignore[attr-defined]
+
+
+def _report_failure(name: str, attachment_id: str, *, terminal: bool) -> None:
+    """Hand a failed job to issue reporting (a no-op unless an admin
+    switched it on). Must be called from inside the ``except`` block: the
+    exception in flight is the handler's.
+
+    Every failed attempt is counted, but only the last delivery — the job
+    given up — makes something to post: one that failed and then
+    succeeded on a retry was a blip, not a bug.
+
+    The report is scrubbed and fingerprinted here and handed to the
+    configured backend: written straight to the queue table on the SQL
+    backend, sent to ``/api/v1/worker/failures`` on the HTTP one. Either
+    way in the background: it cannot delay or break the ack, and nothing
+    here posts to a tracker — the API does that.
+    """
+    exc = sys.exc_info()[1]
+    if exc is None:
+        return
+    try:
+        from ..services import issue_reporting
+        from ..services.failure_report import build_report
+        from ._db_client import get_db
+
+        report, _ = build_report(
+            exc,
+            kind="job",
+            context=name,
+            secrets=issue_reporting.configured_secrets(),
+            # Scrubbed in full where the job's document is known.
+            defer=True,
+        )
+        try:
+            aid: uuid.UUID | None = uuid.UUID(str(attachment_id))
+        except ValueError:
+            aid = None
+
+        async def send() -> None:
+            try:
+                await get_db().record_failure(
+                    report, terminal=terminal, attachment_id=aid
+                )
+            except Exception as err:
+                log.warning(
+                    "[%s] could not record failure for issue reporting: %s",
+                    name,
+                    type(err).__name__,
+                )
+
+        issue_reporting.spawn(send())
+    except Exception:
+        log.debug("[%s] failure report skipped", name, exc_info=True)
 
 
 def main() -> None:

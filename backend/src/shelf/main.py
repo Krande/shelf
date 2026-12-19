@@ -36,8 +36,10 @@ from .api import (
     worker_api,
 )
 from .config import settings
+from .failure_capture import FailureCaptureMiddleware
 from .frame_ancestors import FrameAncestorsMiddleware
 from .preflight import PreflightError, run_readiness_checks, run_startup_checks
+from .services import issue_reporting
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +59,14 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         except PreflightError as exc:
             logger.error("preflight failed: %s", exc)
             raise
-    yield
+    # Posts queued failures to the tracker when an admin has turned issue
+    # reporting on; idles (one settings read per pass) when it is off.
+    stop, poster = issue_reporting.start_poster()
+    try:
+        yield
+    finally:
+        stop.set()
+        await poster
 
 
 app = FastAPI(title="Shelf", version=__version__, lifespan=lifespan)
@@ -79,6 +88,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Unhandled exceptions → issue reporting (a no-op unless switched on in the
+# admin panel). Re-raises, so error responses are unchanged.
+app.add_middleware(FailureCaptureMiddleware)
 
 # Only when configured: unset, no framing header is sent and responses are
 # exactly as before. See frame_ancestors.py.

@@ -47,7 +47,7 @@ spec:
               port: http
             initialDelaySeconds: 2
             periodSeconds: 10
-          {{- include "shelf.containerEnv" . | nindent 10 }}
+          {{- include "shelf.containerEnv" (dict "root" . "component" "api") | nindent 10 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           securityContext:

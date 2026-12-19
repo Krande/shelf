@@ -9,6 +9,7 @@
 
 import { Navigate, NavLink, useParams } from "react-router";
 import {
+  Bug,
   FileText,
   KeyRound,
   Library,
@@ -24,6 +25,7 @@ import AdminSection from "@/components/settings/AdminSection";
 import AppearanceSection from "@/components/settings/AppearanceSection";
 import AuditSection from "@/components/settings/AuditSection";
 import OptionsSection from "@/components/settings/OptionsSection";
+import IssueReportingSection from "@/components/settings/IssueReportingSection";
 import ExtractionSection from "@/components/settings/ExtractionSection";
 import ProcessingSection from "@/components/settings/ProcessingSection";
 import SpacesSection from "@/components/settings/SpacesSection";
@@ -48,6 +50,7 @@ const TABS = [
   // route segment stays "admin" so existing links keep working.
   { id: "admin", label: "Users", Icon: Users, adminOnly: true },
   { id: "audit", label: "Audit log", Icon: ScrollText, adminOnly: true },
+  { id: "reporting", label: "Issue reporting", Icon: Bug, adminOnly: true },
 ] as const;
 
 type TabId = (typeof TABS)[number]["id"];
@@ -125,6 +128,7 @@ export default function SettingsPage() {
         {active.id === "tokens" && <TokenSection />}
         {active.id === "admin" && <AdminSection user={me} />}
         {active.id === "audit" && <AuditSection />}
+        {active.id === "reporting" && <IssueReportingSection />}
 
         <p className="mt-6 text-xs" style={{ color: "var(--color-text-muted)" }}>
           Shelf {__APP_VERSION__}

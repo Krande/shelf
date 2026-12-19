@@ -88,6 +88,7 @@ class AuditAction(StrEnum):
     processing_outline = "processing.outline"
     processing_restore = "processing.restore"
     processing_cancel = "processing.cancel"
+    issue_reporting_update = "settings.issue_reporting"
 
 
 def record(

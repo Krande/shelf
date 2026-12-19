@@ -24,9 +24,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth.provisioning import create_user_with_personal_space
 from ..auth.roles import require_admin
+from ..config import settings
 from ..db import get_session
 from ..models import ROLE_ADMIN, AuditEvent, Space, User
+from ..services import issue_reporting
 from ..services.audit import AuditAction, record
+from ..services.forge_client import ForgeConfigError
 
 router = APIRouter(tags=["admin"])
 
@@ -369,4 +372,142 @@ async def list_audit_events(
     return AuditPage(
         events=events,
         next=_cursor(rows[-1][0]) if more and rows else None,
+    )
+
+
+# ── Issue reporting ──────────────────────────────────────────────────────────
+#
+# What the panel sets: on/off, forge, base URL, repository. The token is
+# not among it — it comes from SHELF_ISSUE_REPORT_TOKEN only — and no
+# response says more about it than whether one is set.
+
+
+class IssueReportingConfig(BaseModel):
+    enabled: bool = False
+    forge: Literal["github", "forgejo"] = "github"
+    base_url: str = Field(default="", max_length=500)
+    repository: str = Field(default="", max_length=200)
+
+
+class IssueReportPostResponse(BaseModel):
+    created_at: str
+    action: str
+    ok: bool
+    fingerprint: str | None
+    issue_url: str | None
+    error: str | None
+
+
+class IssueReportingStatus(IssueReportingConfig):
+    token_configured: bool
+    # Hosts a Forgejo base URL may name (SHELF_ISSUE_REPORT_ALLOWED_HOSTS),
+    # so the panel can say why one is refused before it is.
+    allowed_hosts: list[str]
+    max_new_per_hour: int
+    # Fingerprints with occurrences not yet on the tracker, and how many
+    # of those last failed to post.
+    pending: int
+    failing: int
+    posts: list[IssueReportPostResponse]
+
+
+class IssueReportCheck(BaseModel):
+    name: str
+    ok: bool
+    detail: str
+
+
+class IssueReportTestResponse(BaseModel):
+    ok: bool
+    checks: list[IssueReportCheck]
+
+
+async def _issue_reporting_status(db: AsyncSession) -> IssueReportingStatus:
+    cfg = await issue_reporting.load_config(db)
+    summary = await issue_reporting.status_summary(db)
+    return IssueReportingStatus(
+        enabled=cfg.enabled,
+        forge="forgejo" if cfg.forge == "forgejo" else "github",
+        base_url=cfg.base_url,
+        repository=cfg.repository,
+        token_configured=bool(issue_reporting.token()),
+        allowed_hosts=list(settings.issue_report_allowed_hosts),
+        max_new_per_hour=settings.issue_report_max_new_per_hour,
+        pending=summary["pending"],
+        failing=summary["failing"],
+        posts=[
+            IssueReportPostResponse(
+                created_at=p.created_at.isoformat(),
+                action=p.action,
+                ok=p.ok,
+                fingerprint=p.fingerprint,
+                issue_url=p.issue_url,
+                error=p.error,
+            )
+            for p in summary["posts"]
+        ],
+    )
+
+
+def _as_config(payload: IssueReportingConfig) -> issue_reporting.ReportingConfig:
+    return issue_reporting.ReportingConfig(
+        enabled=payload.enabled,
+        forge=payload.forge,
+        base_url=payload.base_url,
+        repository=payload.repository,
+    )
+
+
+@router.get("/api/admin/issue-reporting", response_model=IssueReportingStatus)
+async def get_issue_reporting(
+    _admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> IssueReportingStatus:
+    return await _issue_reporting_status(db)
+
+
+@router.put("/api/admin/issue-reporting", response_model=IssueReportingStatus)
+async def put_issue_reporting(
+    payload: IssueReportingConfig,
+    admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> IssueReportingStatus:
+    before = await issue_reporting.load_config(db)
+    try:
+        saved = await issue_reporting.save_config(db, _as_config(payload))
+    except ForgeConfigError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+    changes = {
+        k: [getattr(before, k), getattr(saved, k)]
+        for k in ("enabled", "forge", "base_url", "repository")
+        if getattr(before, k) != getattr(saved, k)
+    }
+    if changes:
+        record(
+            db,
+            admin,
+            AuditAction.issue_reporting_update,
+            target_type="settings",
+            label="Issue reporting",
+            details=changes,
+        )
+    await db.commit()
+    return await _issue_reporting_status(db)
+
+
+@router.post("/api/admin/issue-reporting/test", response_model=IssueReportTestResponse)
+async def test_issue_reporting(
+    payload: IssueReportingConfig,
+    _admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> IssueReportTestResponse:
+    """Check the form's values, saved or not, against the forge: can the
+    server's token read the repository and write its issues? Posts
+    nothing. The same host allow-list as saving applies, so the button
+    can't be used to send the token anywhere saving couldn't."""
+    checks = await issue_reporting.run_check(db, _as_config(payload))
+    await db.commit()
+    return IssueReportTestResponse(
+        ok=all(c.ok for c in checks),
+        checks=[IssueReportCheck(name=c.name, ok=c.ok, detail=c.detail) for c in checks],
     )
