@@ -20,6 +20,7 @@ replicaCount: 1
 #   SHELF_S3_ACCESS_KEY_ID, SHELF_S3_SECRET_ACCESS_KEY,
 #   SHELF_GOTENBERG_URL, SHELF_DEV_LOGIN_ENABLED, SHELF_CORS_ORIGINS,
 #   SHELF_PREFLIGHT_ENABLED, SHELF_FRAME_ANCESTORS
+# (The issue-reporting token has a Secret of its own: see issueReporting.)
 existingSecretName: ""
 
 # -- Extra environment variables, appended after envFrom (these win on conflict).
@@ -40,6 +41,20 @@ extraEnv: []
 # or one string written as the CSP directive writes it:
 #   frameAncestors: "'self' https://viewer.example.com"
 frameAncestors: []
+
+# -- Issue reporting (off until an admin switches it on in the app; see
+# DEVELOPERS.md, "Issue reporting"). The token is mounted into the API pods
+# only, from a Secret of its own, so the workers and the migration Job never
+# hold it. (Putting SHELF_ISSUE_REPORT_TOKEN in existingSecretName works
+# too, but hands it to every pod.)
+issueReporting:
+  tokenSecret:
+    name: ""
+    key: token
+  # Hosts a Forgejo base URL may name (SHELF_ISSUE_REPORT_ALLOWED_HOSTS).
+  # Not needed for GitHub.
+  allowedHosts: []
+  #   - git.example.com
 
 ingress:
   enabled: false

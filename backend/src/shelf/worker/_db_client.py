@@ -32,6 +32,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
+from ..services.failure_report import FailureReport
+
 
 @dataclass
 class AttachmentDTO:
@@ -133,6 +135,18 @@ class WorkerDB(Protocol):
     ) -> DerivationDTO | None:
         """Newest ``attachment_derivation`` row for this attachment of
         the given kind, or None if no derivation of that kind exists."""
+        ...
+
+    async def record_failure(
+        self,
+        report: FailureReport,
+        *,
+        terminal: bool,
+        attachment_id: uuid.UUID | None,
+    ) -> None:
+        """Queue a job failure for issue reporting (a no-op while it is
+        switched off). The report is already scrubbed and fingerprinted
+        here; the receiving side scrubs it again against the document."""
         ...
 
 
@@ -310,6 +324,23 @@ class SqlBackend:
             )
 
 
+    async def record_failure(
+        self,
+        report: FailureReport,
+        *,
+        terminal: bool,
+        attachment_id: uuid.UUID | None,
+    ) -> None:
+        from ..db import session_factory
+        from ..services import issue_reporting
+
+        async with session_factory() as s:
+            await issue_reporting.record_report(
+                s, report, terminal=terminal, attachment_id=attachment_id
+            )
+            await s.commit()
+
+
 # ── HTTP backend — calls /api/v1/worker/* ───────────────────────────────────
 
 
@@ -425,6 +456,32 @@ class HttpBackend:
             return None
         r.raise_for_status()
         return _derivation_from_json(r.json())
+
+
+    async def record_failure(
+        self,
+        report: FailureReport,
+        *,
+        terminal: bool,
+        attachment_id: uuid.UUID | None,
+    ) -> None:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=self._timeout) as c:
+            r = await c.post(
+                f"{self._base}/api/v1/worker/failures",
+                headers=self._headers,
+                json={
+                    "fingerprint": report.fingerprint,
+                    "context": report.context,
+                    "error_type": report.error_type,
+                    "message": report.message,
+                    "stack": report.stack,
+                    "terminal": terminal,
+                    "attachment_id": str(attachment_id) if attachment_id else None,
+                },
+            )
+        r.raise_for_status()
 
 
 def _attachment_from_json(d: dict[str, Any]) -> AttachmentDTO:

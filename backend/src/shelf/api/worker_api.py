@@ -15,6 +15,9 @@ actually need:
 * ``GET  /api/v1/worker/processing/{id}``   — the current state of
   the processing row, used by the cancel-poll loop and for the
   pre-pickup short-circuit.
+* ``POST /api/v1/worker/failures``          — a failed job, for issue
+  reporting (see ``services/issue_reporting.py``). Scrubbed again here
+  against the job's document before anything is queued.
 * ``POST /api/v1/worker/processing/{id}``   — partial UPSERT of the
   fields workers write (status, engine label, completed_at,
   progress_*, original_preserved_at). Payload is a strict subset of
@@ -31,7 +34,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,6 +47,8 @@ from ..models import (
     AttachmentDerivation,
     AttachmentProcessing,
 )
+from ..services import issue_reporting
+from ..services.failure_report import MESSAGE_CAP, STACK_CAP, FailureReport
 
 router = APIRouter(tags=["worker"], prefix="/api/v1/worker")
 
@@ -341,3 +346,48 @@ async def latest_derivation(
             status.HTTP_404_NOT_FOUND, "No derivation of that kind"
         )
     return row
+
+
+class WorkerFailureReport(BaseModel):
+    """A job a worker gave up on (or one failed attempt at it).
+
+    Bounded and shaped tightly: the text ends up on an issue tracker, and
+    a worker token should be able to say "this job failed like this" and
+    nothing more. The kind is always "job" — a worker cannot file a
+    request failure — and the context is a job name, not free text.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{12}$")
+    context: str = Field(pattern=r"^[a-z][a-z0-9-]{0,31}$")
+    error_type: str = Field(max_length=200, pattern=r"^[A-Za-z_][A-Za-z0-9_.]*$")
+    message: str = Field(max_length=MESSAGE_CAP + 100)
+    stack: str = Field(max_length=STACK_CAP + 100)
+    terminal: bool = True
+    attachment_id: uuid.UUID | None = None
+
+
+@router.post("/failures", status_code=status.HTTP_202_ACCEPTED)
+async def report_failure(
+    payload: WorkerFailureReport,
+    _token: Annotated[ApiToken, Depends(require_worker_token)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> dict[str, bool]:
+    """Queue a worker's failure for issue reporting. `recorded` is false
+    while reporting is switched off; nothing is kept then."""
+    recorded = await issue_reporting.record_report(
+        db,
+        FailureReport(
+            fingerprint=payload.fingerprint,
+            kind="job",
+            context=payload.context,
+            error_type=payload.error_type,
+            message=payload.message,
+            stack=payload.stack,
+        ),
+        terminal=payload.terminal,
+        attachment_id=payload.attachment_id,
+    )
+    await db.commit()
+    return {"recorded": recorded}

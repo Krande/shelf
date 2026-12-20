@@ -134,6 +134,9 @@ def _shipped_role_defaults(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 _TABLES_TO_TRUNCATE = (
     "audit_events",
+    "failure_fingerprints",
+    "issue_report_posts",
+    "issue_report_settings",
     "api_tokens",
     "annotations",
     "attachment_derivation",

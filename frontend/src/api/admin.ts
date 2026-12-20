@@ -92,3 +92,68 @@ export function updateUser(
     body: JSON.stringify(input),
   });
 }
+
+// ── Issue reporting ─────────────────────────────────────────────────────────
+
+export type Forge = "github" | "forgejo";
+
+/** What the panel sets. The token is not part of it: it lives only in the
+ * server's environment (SHELF_ISSUE_REPORT_TOKEN), and the API says no
+ * more about it than whether one is set. */
+export interface IssueReportingConfig {
+  enabled: boolean;
+  forge: Forge;
+  /** Forgejo only, e.g. https://git.example.com. */
+  base_url: string;
+  /** owner/name */
+  repository: string;
+}
+
+export interface IssueReportPost {
+  created_at: string;
+  /** "open" | "comment" | "reopen" | "test" */
+  action: string;
+  ok: boolean;
+  fingerprint: string | null;
+  issue_url: string | null;
+  error: string | null;
+}
+
+export interface IssueReportingStatus extends IssueReportingConfig {
+  token_configured: boolean;
+  allowed_hosts: string[];
+  max_new_per_hour: number;
+  /** Failures not yet on the tracker, and how many of those last failed to post. */
+  pending: number;
+  failing: number;
+  posts: IssueReportPost[];
+}
+
+export interface IssueReportCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export function fetchIssueReporting(): Promise<IssueReportingStatus> {
+  return apiFetch<IssueReportingStatus>("/api/admin/issue-reporting");
+}
+
+export function saveIssueReporting(
+  config: IssueReportingConfig,
+): Promise<IssueReportingStatus> {
+  return apiFetch<IssueReportingStatus>("/api/admin/issue-reporting", {
+    method: "PUT",
+    body: JSON.stringify(config),
+  });
+}
+
+/** Checks the token can read the repository and write issues. Posts nothing. */
+export function testIssueReporting(
+  config: IssueReportingConfig,
+): Promise<{ ok: boolean; checks: IssueReportCheck[] }> {
+  return apiFetch("/api/admin/issue-reporting/test", {
+    method: "POST",
+    body: JSON.stringify(config),
+  });
+}

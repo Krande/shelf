@@ -9,6 +9,12 @@ from .attachments import (
 from .audit import AuditEvent
 from .base import UUIDPK, Base, Timestamps
 from .collections import Collection, ItemCollection
+from .issue_reports import (
+    SETTINGS_ROW_ID,
+    FailureFingerprint,
+    IssueReportPost,
+    IssueReportSettings,
+)
 from .items import Item
 from .notes import (
     VISIBILITIES,
@@ -26,6 +32,7 @@ __all__ = [
     "ROLES",
     "ROLE_ADMIN",
     "ROLE_USER",
+    "SETTINGS_ROW_ID",
     "UUIDPK",
     "VISIBILITIES",
     "VISIBILITY_PRIVATE",
@@ -41,7 +48,10 @@ __all__ = [
     "Base",
     "Collection",
     "ExtractionStatus",
+    "FailureFingerprint",
     "Identity",
+    "IssueReportPost",
+    "IssueReportSettings",
     "Item",
     "ItemCollection",
     "ItemTag",
