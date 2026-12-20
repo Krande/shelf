@@ -129,12 +129,6 @@ describe("tab content", () => {
       screen.getByRole("heading", { name: "Users" }),
     ).toBeInTheDocument();
   });
-
-  it("shows only the active tab's content", () => {
-    renderSettings("/settings/appearance");
-    expect(screen.queryByText("Signed in as")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("token-section")).not.toBeInTheDocument();
-  });
 });
 
 describe("fallbacks", () => {

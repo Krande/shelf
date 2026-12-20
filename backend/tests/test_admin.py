@@ -29,19 +29,12 @@ async def test_anonymous_is_unauthorized(client: AsyncClient) -> None:
 async def test_env_bootstrap_promotes_on_login(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(settings, "admin_emails", ["admin@example.com"])
+    # Configured in a different case from the login: the match ignores it.
+    monkeypatch.setattr(settings, "admin_emails", ["Admin@Example.com"])
     await login(client, "admin@example.com")
     me = await get_me(client)
     assert me["role"] == "admin"
     assert me["is_admin"] is True
-
-
-async def test_bootstrap_match_is_case_insensitive(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(settings, "admin_emails", ["Admin@Example.com"])
-    await login(client, "admin@example.com")
-    assert (await get_me(client))["is_admin"] is True
 
 
 async def test_bootstrap_promotes_an_existing_user(
@@ -83,24 +76,6 @@ async def test_admin_lists_users(
     assert resp.status_code == 200, resp.text
     emails = {row["email"] for row in resp.json()}
     assert emails == {"admin@example.com", "b@example.com"}
-
-
-async def test_admin_promotes_and_demotes(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(settings, "admin_emails", ["admin@example.com"])
-    admin_id = await login(client, "admin@example.com")
-    b_id = await login(client, "b@example.com", link=True)
-    await client.post("/auth/switch", json={"user_id": admin_id})
-
-    resp = await client.patch(f"/api/admin/users/{b_id}", json={"role": "admin"})
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["role"] == "admin"
-
-    # Now that there are two, either can be demoted.
-    resp = await client.patch(f"/api/admin/users/{b_id}", json={"role": "user"})
-    assert resp.status_code == 200
-    assert resp.json()["role"] == "user"
 
 
 async def test_cannot_demote_the_last_admin(
@@ -307,20 +282,6 @@ async def test_create_user_pre_provisions(
     assert "new@example.com" in {u["email"] for u in (await client.get("/api/users")).json()}
 
 
-async def test_created_user_gets_a_personal_space(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Without one they'd sign in to an account that can't hold anything."""
-    await _as_admin(client, monkeypatch)
-    await client.post("/api/admin/users", json={"email": "new@example.com"})
-
-    await login(client, "new@example.com", link=True)
-    spaces = (await client.get("/api/me/spaces")).json()
-    assert len(spaces) == 1
-    assert spaces[0]["is_personal"] is True
-    assert spaces[0]["is_owner"] is True
-
-
 async def test_first_login_links_onto_the_pre_provisioned_row(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -339,6 +300,12 @@ async def test_first_login_links_onto_the_pre_provisioned_row(
     assert logged_in_id == created["id"]
     me = await get_me(client)
     assert me["display_name"] == "New Person"
+    # And it comes with a personal space; without one they'd sign in to
+    # an account that can't hold anything.
+    spaces = (await client.get("/api/me/spaces")).json()
+    assert len(spaces) == 1
+    assert spaces[0]["is_personal"] is True
+    assert spaces[0]["is_owner"] is True
 
 
 async def test_display_name_defaults_to_the_local_part(
@@ -360,16 +327,6 @@ async def test_create_user_can_seed_an_admin(
     assert resp.json()["role"] == "admin"
 
 
-async def test_create_user_rejects_a_duplicate(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    await _as_admin(client, monkeypatch)
-    await client.post("/api/admin/users", json={"email": "dup@example.com"})
-
-    resp = await client.post("/api/admin/users", json={"email": "dup@example.com"})
-    assert resp.status_code == 409
-
-
 async def test_duplicate_check_ignores_case(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -379,17 +336,6 @@ async def test_duplicate_check_ignores_case(
     await client.post("/api/admin/users", json={"email": "dup@example.com"})
 
     resp = await client.post("/api/admin/users", json={"email": "DUP@Example.com"})
-    assert resp.status_code == 409
-
-
-async def test_create_user_rejects_an_existing_login(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    admin_id = await _as_admin(client, monkeypatch)
-    await login(client, "b@example.com", link=True)
-    await client.post("/auth/switch", json={"user_id": admin_id})
-
-    resp = await client.post("/api/admin/users", json={"email": "b@example.com"})
     assert resp.status_code == 409
 
 

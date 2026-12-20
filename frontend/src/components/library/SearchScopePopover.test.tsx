@@ -27,11 +27,7 @@ describe("SearchScopePopover", () => {
     );
     await userEvent.click(screen.getByRole("button", { name: /search scope/i }));
     expect(screen.getByRole("button", { name: /^default$/i })).toBeInTheDocument();
-  });
-
-  it("searches designation by default", async () => {
-    render(<SearchScopePopover scope={[...ALL_SEARCH_SCOPES]} onChange={() => {}} />);
-    await userEvent.click(screen.getByRole("button", { name: /search scope/i }));
+    // Designation is part of the default scope.
     expect(screen.getByRole("checkbox", { name: /^designation$/i })).toBeChecked();
   });
 

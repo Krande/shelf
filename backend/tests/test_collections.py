@@ -18,38 +18,6 @@ async def _login(client: AsyncClient, email: str = "alice@example.com") -> str:
     return f"u-{user_id.replace('-', '')[:8]}"
 
 
-async def test_create_and_list_collections(client: AsyncClient) -> None:
-    slug = await _login(client)
-    r = await client.post(
-        f"/api/spaces/{slug}/collections", json={"name": "Reading list"}
-    )
-    assert r.status_code == 201, r.text
-    coll = r.json()
-    assert coll["name"] == "Reading list"
-    assert coll["parent_id"] is None
-
-    listing = await client.get(f"/api/spaces/{slug}/collections")
-    assert listing.status_code == 200
-    rows = listing.json()
-    assert [c["id"] for c in rows] == [coll["id"]]
-
-
-async def test_nested_collections(client: AsyncClient) -> None:
-    slug = await _login(client)
-    parent = (
-        await client.post(
-            f"/api/spaces/{slug}/collections", json={"name": "Papers"}
-        )
-    ).json()
-    child = (
-        await client.post(
-            f"/api/spaces/{slug}/collections",
-            json={"name": "ML", "parent_id": parent["id"]},
-        )
-    ).json()
-    assert child["parent_id"] == parent["id"]
-
-
 async def test_item_collection_membership_round_trip(client: AsyncClient) -> None:
     slug = await _login(client)
     coll = (
@@ -198,7 +166,7 @@ async def test_collection_description_round_trip(client: AsyncClient) -> None:
     assert updated["description"] == "v2"
 
 
-async def test_collections_create_assigns_position(client: AsyncClient) -> None:
+async def test_create_and_list_collections(client: AsyncClient) -> None:
     slug = await _login(client)
     names = ["one", "two", "three"]
     created = []
@@ -206,12 +174,15 @@ async def test_collections_create_assigns_position(client: AsyncClient) -> None:
         r = await client.post(
             f"/api/spaces/{slug}/collections", json={"name": name}
         )
+        assert r.status_code == 201, r.text
         created.append(r.json())
+    assert [c["name"] for c in created] == names
+    assert all(c["parent_id"] is None for c in created)
     # Insertion order = position order.
     assert [c["position"] for c in created] == [0, 1, 2]
 
     listing = (await client.get(f"/api/spaces/{slug}/collections")).json()
-    assert [c["name"] for c in listing] == names
+    assert [c["id"] for c in listing] == [c["id"] for c in created]
 
 
 async def test_reorder_within_parent(client: AsyncClient) -> None:

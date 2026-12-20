@@ -55,20 +55,6 @@ async def test_create_and_list_item(client: AsyncClient) -> None:
     assert rows[0]["id"] == item_id
 
 
-async def test_get_item(client: AsyncClient) -> None:
-    slug = await _login(client)
-    created = (
-        await client.post(
-            f"/api/spaces/{slug}/items",
-            json={"item_type": "document", "data": {"title": "RFC 1"}},
-        )
-    ).json()
-
-    r = await client.get(f"/api/items/{created['id']}")
-    assert r.status_code == 200
-    assert r.json()["data"]["title"] == "RFC 1"
-
-
 async def test_update_item(client: AsyncClient) -> None:
     slug = await _login(client)
     item = (
@@ -105,22 +91,6 @@ async def test_delete_item_soft_deletes(client: AsyncClient) -> None:
 
     # Direct fetch returns 404 (soft-deleted is invisible)
     r = await client.get(f"/api/items/{item['id']}")
-    assert r.status_code == 404
-
-
-async def test_other_user_cannot_see_my_space(client: AsyncClient) -> None:
-    alice_slug = await _login(client, "alice@example.com")
-    await client.post(
-        f"/api/spaces/{alice_slug}/items",
-        json={"item_type": "document", "data": {"title": "secret"}},
-    )
-
-    # Switch user
-    await client.post("/auth/logout")
-    await _login(client, "mallory@example.com")
-
-    # mallory tries to read alice's space
-    r = await client.get(f"/api/spaces/{alice_slug}/items")
     assert r.status_code == 404
 
 

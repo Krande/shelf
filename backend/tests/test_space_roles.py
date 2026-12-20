@@ -77,10 +77,7 @@ async def test_viewer_can_read(client: AsyncClient) -> None:
     assert listing.status_code == 200
     assert [i["data"]["title"] for i in listing.json()["items"]] == ["Shared doc"]
     assert (await client.get(f"/api/items/{item_id}")).status_code == 200
-
-
-async def test_viewer_sees_the_space_in_their_listing(client: AsyncClient) -> None:
-    slug, _, _ = await _setup(client, "viewer")
+    # And the space is in their listing, at that role.
     spaces = {s["slug"]: s for s in (await client.get("/api/me/spaces")).json()}
     assert spaces[slug]["role"] == "viewer"
     assert spaces[slug]["is_owner"] is False
@@ -179,10 +176,6 @@ async def test_editor_can_write_content(client: AsyncClient) -> None:
     assert (
         await client.post(f"/api/spaces/{slug}/tags", json={"name": "ok"})
     ).status_code == 201
-
-
-async def test_editor_role_reported(client: AsyncClient) -> None:
-    slug, _, _ = await _setup(client, "editor")
     spaces = {s["slug"]: s for s in (await client.get("/api/me/spaces")).json()}
     assert spaces[slug]["role"] == "editor"
     assert spaces[slug]["is_owner"] is False

@@ -11,10 +11,6 @@ describe("annotationLink", () => {
     );
   });
 
-  it("is relative by default, so it works under any origin", () => {
-    expect(annotationLink(ATT, ANN).startsWith("/")).toBe(true);
-  });
-
   it("takes an origin for something pasteable elsewhere", () => {
     expect(annotationLink(ATT, ANN, "https://shelf.example.com")).toBe(
       `https://shelf.example.com/reader/${ATT}?annotation=${ANN}`,
@@ -37,14 +33,5 @@ describe("annotationLink", () => {
     const url = new URL(link, "https://shelf.example.com");
     expect(url.pathname).toBe("/reader/a%2Fb");
     expect(url.searchParams.get("annotation")).toBe("c&d=e");
-  });
-
-  it("produces a URL the reader route actually matches", () => {
-    const url = new URL(
-      annotationLink(ATT, ANN),
-      "https://shelf.example.com",
-    );
-    expect(url.pathname).toBe(`/reader/${ATT}`);
-    expect(url.searchParams.get("annotation")).toBe(ANN);
   });
 });

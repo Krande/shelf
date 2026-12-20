@@ -68,11 +68,14 @@ describe("new collection placement", () => {
     });
   });
 
-  it("puts it at the root when no collection is open", async () => {
+  it.each([
+    ["no collection", null],
+    ["Unfiled", "unfiled"],
+  ])("puts it at the root when %s is open", async (_, open) => {
     const fetchFn = mockFetch({
       "/api/spaces/my-space/collections": { body: [REPORTS, DRAFTS] },
     });
-    render(null);
+    render(open);
     await screen.findByText("Reports");
 
     await userEvent.click(
@@ -83,23 +86,6 @@ describe("new collection placement", () => {
     await waitFor(() => {
       // No parent_id at all, rather than an explicit null — the API
       // treats the field's absence as "root".
-      expect(createdBody(fetchFn)).toEqual({ name: "Loose" });
-    });
-  });
-
-  it("puts it at the root when Unfiled is open", async () => {
-    const fetchFn = mockFetch({
-      "/api/spaces/my-space/collections": { body: [REPORTS, DRAFTS] },
-    });
-    render("unfiled");
-    await screen.findByText("Reports");
-
-    await userEvent.click(
-      screen.getByRole("button", { name: /^new collection$/i }),
-    );
-    await userEvent.type(screen.getByRole("textbox"), "Loose{Enter}");
-
-    await waitFor(() => {
       expect(createdBody(fetchFn)).toEqual({ name: "Loose" });
     });
   });

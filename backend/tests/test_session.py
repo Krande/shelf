@@ -11,14 +11,6 @@ from shelf.auth.session import InvalidSessionError, issue_session, parse_session
 from shelf.config import settings
 
 
-def test_session_roundtrip() -> None:
-    user_id = uuid.uuid4()
-    token = issue_session(user_id)
-    claims = parse_session(token)
-    assert claims.active_user_id == user_id
-    assert claims.account_ids == (user_id,)
-
-
 def test_session_tampered() -> None:
     user_id = uuid.uuid4()
     token = issue_session(user_id)

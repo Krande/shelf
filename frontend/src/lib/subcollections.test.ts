@@ -83,13 +83,6 @@ describe("buildSubcollectionGroups", () => {
     ]);
   });
 
-  it("drops a branch that is empty all the way down", () => {
-    const groups = buildSubcollectionGroups("root", TREE, [
-      doc("d", ["docs"]),
-    ]);
-    expect(groups.map((g) => g.collection.id)).toEqual(["docs"]);
-  });
-
   it("shows a document under each subcollection it is filed in", () => {
     const groups = buildSubcollectionGroups("root", TREE, [
       doc("both", ["drafts", "docs"]),

@@ -55,7 +55,7 @@ async def two_spaces(
 async def test_copy_lands_in_the_target(
     client: AsyncClient, two_spaces: tuple[str, str, str]
 ) -> None:
-    _source, target, item_id = two_spaces
+    source, target, item_id = two_spaces
     r = await client.post(
         f"/api/items/{item_id}/copy", json={"target_slug": target}
     )
@@ -67,13 +67,14 @@ async def test_copy_lands_in_the_target(
     assert [i["data"]["title"] for i in listed["items"]] == ["ACME-RP-7"]
     assert listed["items"][0]["id"] == body["item_id"]
     assert listed["items"][0]["is_inherited"] is False
-
-
-async def test_the_original_stays_put(
-    client: AsyncClient, two_spaces: tuple[str, str, str]
-) -> None:
-    source, target, item_id = two_spaces
-    await client.post(f"/api/items/{item_id}/copy", json={"target_slug": target})
+    # Without a target collection it lands unfiled, as copies did before
+    # the option existed.
+    assert body["collection_id"] is None
+    unfiled = await client.get(
+        f"/api/spaces/{target}/items", params={"collection": "unfiled"}
+    )
+    assert body["item_id"] in [i["id"] for i in unfiled.json()["items"]]
+    # And the original stays put.
     listed = (await client.get(f"/api/spaces/{source}/items")).json()
     assert [i["id"] for i in listed["items"]] == [item_id]
 
@@ -307,48 +308,19 @@ async def test_copy_files_the_copy_under_a_target_collection(
     assert [i["id"] for i in listed.json()["items"]] == [r.json()["item_id"]]
 
 
-async def test_copy_without_a_collection_lands_unfiled(
-    client: AsyncClient, two_spaces: tuple[str, str, str]
-) -> None:
-    """Omitting it keeps the behaviour copies had before it existed."""
-    _source, target, item_id = two_spaces
-    r = await client.post(
-        f"/api/items/{item_id}/copy", json={"target_slug": target}
-    )
-    assert r.status_code == 201, r.text
-    assert r.json()["collection_id"] is None
-
-    unfiled = await client.get(
-        f"/api/spaces/{target}/items", params={"collection": "unfiled"}
-    )
-    assert r.json()["item_id"] in [i["id"] for i in unfiled.json()["items"]]
-
-
 async def test_copy_rejects_a_collection_from_the_source_space(
     client: AsyncClient, two_spaces: tuple[str, str, str]
 ) -> None:
-    """A folder id only means something in the space that owns it."""
+    """A folder id only means something in the space that owns it. The
+    404 aborts the copy rather than leaving it unfiled."""
     source, target, item_id = two_spaces
     theirs = await _collection(client, source, "Source side")
+    before = len((await client.get(f"/api/spaces/{target}/items")).json()["items"])
 
     r = await client.post(
         f"/api/items/{item_id}/copy",
         json={"target_slug": target, "target_collection_id": theirs},
     )
     assert r.status_code == 404, r.text
-
-
-async def test_a_refused_collection_copies_nothing(
-    client: AsyncClient, two_spaces: tuple[str, str, str]
-) -> None:
-    """The 404 aborts the copy rather than leaving it unfiled."""
-    source, target, item_id = two_spaces
-    theirs = await _collection(client, source, "Source side")
-
-    before = len((await client.get(f"/api/spaces/{target}/items")).json()["items"])
-    await client.post(
-        f"/api/items/{item_id}/copy",
-        json={"target_slug": target, "target_collection_id": theirs},
-    )
     after = len((await client.get(f"/api/spaces/{target}/items")).json()["items"])
     assert after == before

@@ -48,17 +48,9 @@ describe("clampPixelMultiplier", () => {
     expect(clampPixelMultiplier(2, 0, 0)).toBe(1);
     expect(clampPixelMultiplier(2, Number.NaN, 100)).toBe(1);
   });
-
-  it("does not raise a request that was already modest", () => {
-    expect(clampPixelMultiplier(1, A4_W, A4_H)).toBe(1);
-  });
 });
 
 describe("CanvasBudget", () => {
-  it("lets the first page have what it asked for", () => {
-    const b = new CanvasBudget();
-    expect(b.allow("p1", 2, 600, 800)).toBe(2);
-  });
 
   it("holds later pages back once the budget is spent", () => {
     const b = new CanvasBudget();

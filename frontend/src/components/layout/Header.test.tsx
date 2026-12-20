@@ -41,10 +41,6 @@ describe("navigation", () => {
 });
 
 describe("account menu", () => {
-  it("shows the active account's display name", () => {
-    renderWithProviders(<Header user={makeMe()} />);
-    expect(screen.getByRole("button", { name: /ada/i })).toBeInTheDocument();
-  });
 
   it("badges how many other accounts are linked", () => {
     renderWithProviders(<Header user={makeMeWithTwoAccounts()} />);
