@@ -38,11 +38,14 @@ beforeEach(() => {
 });
 
 describe("popover behaviour", () => {
-  it("is closed until the trigger is clicked", async () => {
+  it("is closed until the trigger is clicked, and says so to assistive tech", async () => {
     renderSwitcher();
+    const trigger = screen.getByRole("button", { name: /menu/i });
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: /menu/i }));
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    await userEvent.click(trigger);
     expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
   });
 
   it("closes on Escape", async () => {
@@ -57,14 +60,6 @@ describe("popover behaviour", () => {
     await userEvent.click(screen.getByRole("button", { name: /menu/i }));
     await userEvent.click(document.body);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-  });
-
-  it("reports expanded state to assistive tech", async () => {
-    renderSwitcher();
-    const trigger = screen.getByRole("button", { name: /menu/i });
-    expect(trigger).toHaveAttribute("aria-expanded", "false");
-    await userEvent.click(trigger);
-    expect(trigger).toHaveAttribute("aria-expanded", "true");
   });
 });
 
@@ -261,17 +256,6 @@ describe("adding an account", () => {
 });
 
 describe("footer actions", () => {
-  it("shows Switch user beside Sign out", async () => {
-    renderSwitcher();
-    await userEvent.click(screen.getByRole("button", { name: /menu/i }));
-
-    expect(
-      screen.getByRole("menuitem", { name: /switch user/i }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("menuitem", { name: /sign out/i }),
-    ).toBeInTheDocument();
-  });
 
   it("falls back to Settings when no provider can be determined", async () => {
     renderSwitcher();

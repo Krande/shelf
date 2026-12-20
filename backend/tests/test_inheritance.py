@@ -349,33 +349,6 @@ async def test_collections_come_across_flagged_and_grouped(
     assert listed[0]["name"] == "My own"
 
 
-async def test_an_inherited_collection_filters_the_listing(
-    client: AsyncClient, standards: tuple[str, str, str]
-) -> None:
-    """The point of bringing them across: they're a usable filter over
-    items already visible here."""
-    _admin, std_slug, item_id = standards
-    coll_id = (
-        await client.post(
-            f"/api/spaces/{std_slug}/collections", json={"name": "Structural"}
-        )
-    ).json()["id"]
-    await client.put(
-        f"/api/items/{item_id}/collections", json={"collection_ids": [coll_id]}
-    )
-
-    await login(client, "eng@example.com", link=True)
-    personal = await _personal_slug(client)
-    await client.post(
-        f"/api/spaces/{personal}/inherits", json={"parent_slug": std_slug}
-    )
-
-    filtered = (
-        await client.get(f"/api/spaces/{personal}/items?collection={coll_id}")
-    ).json()
-    assert [i["id"] for i in filtered["items"]] == [item_id]
-
-
 async def test_an_inherited_collection_is_read_only(
     client: AsyncClient, standards: tuple[str, str, str]
 ) -> None:

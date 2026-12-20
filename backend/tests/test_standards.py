@@ -91,15 +91,8 @@ async def test_revisions_are_newest_first(
     body = (await client.get(f"/api/items/{ids['2007']}/revisions")).json()
     assert [r["label"] for r in body["revisions"]] == ["2020", "2014", "2007"]
     assert body["family"]["designation"] == "ACME 1234"
-
-
-async def test_the_newest_is_flagged_latest(
-    client: AsyncClient, library: tuple[str, str, dict[str, str]]
-) -> None:
-    _admin, _slug, ids = library
-    body = (await client.get(f"/api/items/{ids['2007']}/revisions")).json()
-    latest = [r["label"] for r in body["revisions"] if r["is_latest"]]
-    assert latest == ["2020"]
+    # The newest is the one flagged latest.
+    assert [r["label"] for r in body["revisions"] if r["is_latest"]] == ["2020"]
     assert body["is_latest_known"] is True
 
 
@@ -265,14 +258,7 @@ async def test_pinning_hides_the_other_revisions(
     assert [i["id"] for i in listed["items"]] == [ids["2007"]]
     assert listed["total"] == 1
 
-
-async def test_revisions_all_reveals_them_again(
-    client: AsyncClient, project: tuple[str, str, dict[str, str]]
-) -> None:
-    slug, family_id, ids = project
-    await client.put(
-        f"/api/spaces/{slug}/pins/{family_id}", json={"item_id": ids["2007"]}
-    )
+    # ?revisions=all reveals them again.
     listed = (await client.get(f"/api/spaces/{slug}/items?revisions=all")).json()
     assert len(listed["items"]) == 3
 

@@ -85,7 +85,7 @@ describe("space scoping", () => {
     ).toBeInTheDocument();
   });
 
-  it("lists every space once restriction is ticked", async () => {
+  it("lists every space once restriction is ticked, inherited ones read-only", async () => {
     await openForm();
     await userEvent.click(
       screen.getByRole("checkbox", { name: /restrict to specific spaces/i }),
@@ -95,16 +95,7 @@ describe("space scoping", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("checkbox", { name: /My shelf/ })).toBeInTheDocument();
     expect(screen.getByRole("checkbox", { name: /Standards/ })).toBeInTheDocument();
-  });
-
-  it("marks an inherited space as read-only", async () => {
-    await openForm();
-    await userEvent.click(
-      screen.getByRole("checkbox", { name: /restrict to specific spaces/i }),
-    );
-    expect(
-      await screen.findByText(/inherited · read-only/i),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/inherited · read-only/i)).toBeInTheDocument();
   });
 
   it("POSTs the selected space ids", async () => {

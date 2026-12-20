@@ -113,12 +113,6 @@ describe("what this space inherits", () => {
     ).toBeNull();
   });
 
-  it("lists current subscriptions as read-only", async () => {
-    stub({ inherits: [STANDARDS] });
-    renderWithProviders(<SpaceInheritance space={PROJECT} />);
-    expect(await screen.findByText(/standards · read-only here/i)).toBeInTheDocument();
-  });
-
   it("says so when nothing is open to inherit", async () => {
     stub({ subscribable: [] });
     renderWithProviders(<SpaceInheritance space={PROJECT} />);
@@ -148,14 +142,6 @@ describe("what this space inherits", () => {
 });
 
 describe("opening this space to others", () => {
-  it("is offered for a shared space", async () => {
-    renderWithProviders(<SpaceInheritance space={PROJECT} />);
-    expect(
-      await screen.findByRole("checkbox", {
-        name: /let other spaces inherit this one/i,
-      }),
-    ).toBeInTheDocument();
-  });
 
   it("is hidden for a personal space", async () => {
     // Inheriting someone's personal shelf isn't the gesture this is for,

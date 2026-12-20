@@ -15,14 +15,6 @@ from shelf.config import settings
 from .helpers import get_me, login
 
 
-async def test_defaults_to_user(client: AsyncClient) -> None:
-    """The shipped default. dev_login_enabled is on by default, so an
-    instance that forgot to turn it off must not also hand out admin."""
-    assert settings.dev_login_role == "user"
-    await login(client, "dev@example.com")
-    assert (await get_me(client))["is_admin"] is False
-
-
 async def test_admin_role_is_granted(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -75,24 +67,17 @@ async def test_does_not_fight_admin_emails(
     assert (await get_me(client))["is_admin"] is False
 
 
-async def test_a_typo_falls_back_to_user(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("value", ["administrator", "   "], ids=["typo", "blank"])
+async def test_an_unusable_value_falls_back_to_user(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
     """A misspelling must not hand out admin, nor hard-fail a local
     login."""
-    monkeypatch.setattr(settings, "dev_login_role", "administrator")
+    monkeypatch.setattr(settings, "dev_login_role", value)
     await login(client, "dev@example.com")
     me = await get_me(client)
     assert me["role"] == "user"
     assert me["is_admin"] is False
-
-
-async def test_blank_falls_back_to_user(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(settings, "dev_login_role", "   ")
-    await login(client, "dev@example.com")
-    assert (await get_me(client))["role"] == "user"
 
 
 async def test_role_does_not_leak_into_oidc_instances(

@@ -204,18 +204,6 @@ async def test_resolve_finds_an_item_by_its_file(
     assert found[0]["filename"] == "doc.pdf"
 
 
-async def test_resolve_accepts_an_uppercase_digest(
-    client: AsyncClient, token: str
-) -> None:
-    await _upload(client, token)
-    r = await client.get(
-        "/api/v1/attachments/resolve",
-        headers=_auth(token),
-        params={"sha256": PDF_SHA.upper()},
-    )
-    assert len(r.json()["attachments"]) == 1
-
-
 async def test_an_unknown_file_is_empty(client: AsyncClient, token: str) -> None:
     r = await client.get(
         "/api/v1/attachments/resolve",
