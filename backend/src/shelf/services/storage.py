@@ -8,7 +8,7 @@ Azure Blob, GCS, or a local filesystem. The backend is chosen by config.
 import logging
 import secrets
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from datetime import timedelta
 
@@ -22,8 +22,11 @@ from obstore.store import (
     ObjectStore,
     S3Store,
 )
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
+from ..models import Attachment, AttachmentDerivation
 
 DEFAULT_PRESIGN_TTL = timedelta(minutes=15)
 
@@ -274,6 +277,11 @@ def original_key(storage_key: str) -> str:
     return storage_key + ORIGINAL_SUFFIX
 
 
+def derived_prefix(storage_key: str) -> str:
+    """The "directory" every derivation of ``storage_key`` lives under."""
+    return f"{storage_key}/derived/"
+
+
 def derived_key(storage_key: str, kind: str) -> str:
     """Generate a unique storage key for a derivation of ``storage_key``.
 
@@ -285,7 +293,76 @@ def derived_key(storage_key: str, kind: str) -> str:
     backstop.
     """
     suffix = secrets.token_hex(4)
-    return f"{storage_key}/derived/{kind}-{suffix}.pdf"
+    return f"{derived_prefix(storage_key)}{kind}-{suffix}.pdf"
+
+
+async def attachment_blob_keys(
+    db: AsyncSession, attachment_ids: Collection[uuid.UUID]
+) -> list[str]:
+    """Every object key the given attachments own in the bucket.
+
+    That is each attachment's live blob, its ``.original`` snapshot (listed
+    whether or not one was ever made; deleting a missing key is harmless)
+    and every derivation's key. Must run before the rows are deleted: the
+    derivation rows cascade with their attachment, and with them the only
+    record of where the derived PDFs live.
+    """
+    ids = list(attachment_ids)
+    if not ids:
+        return []
+    live = (
+        await db.execute(
+            select(Attachment.storage_key).where(Attachment.id.in_(ids))
+        )
+    ).scalars().all()
+    derived = (
+        await db.execute(
+            select(AttachmentDerivation.storage_key).where(
+                AttachmentDerivation.attachment_id.in_(ids)
+            )
+        )
+    ).scalars().all()
+    keys: list[str] = []
+    for key in live:
+        keys += [key, original_key(key)]
+    keys += derived
+    return keys
+
+
+async def delete_objects(keys: Collection[str]) -> None:
+    """Delete each key, logging rather than raising on a failure.
+
+    Meant to run after the rows naming these keys are committed away: the
+    row removal is what the caller asked for, and one unreachable object
+    must not stop the others from going. A leftover object is an orphan in
+    the bucket, never a dangling reference.
+    """
+    for key in keys:
+        try:
+            await delete_object(key)
+        except Exception as exc:
+            log.warning("storage: could not delete %s: %s", key, exc)
+
+
+@asynccontextmanager
+async def delete_attachment_blobs(
+    db: AsyncSession, attachment_ids: Collection[uuid.UUID]
+) -> AsyncIterator[None]:
+    """Delete the attachments' objects once the block that removes their
+    rows has finished.
+
+    Keys are collected on entry, while the rows (and their derivation rows)
+    still exist. The block deletes the rows and commits; only if it exits
+    without raising are the objects deleted, so a failed commit leaves the
+    bucket untouched and every surviving row still points at its bytes::
+
+        async with storage.delete_attachment_blobs(db, [att.id]):
+            await db.delete(att)
+            await db.commit()
+    """
+    keys = await attachment_blob_keys(db, attachment_ids)
+    yield
+    await delete_objects(keys)
 
 
 async def object_exists(key: str) -> bool:
@@ -359,9 +436,13 @@ __all__ = [
     "MemoryStore",
     "ObjectStore",
     "S3Store",
+    "attachment_blob_keys",
     "copy_object",
+    "delete_attachment_blobs",
     "delete_object",
+    "delete_objects",
     "derived_key",
+    "derived_prefix",
     "ensure_original",
     "get_store",
     "head_object",

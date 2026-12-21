@@ -53,6 +53,7 @@ from ..models import (
     Tag,
     User,
 )
+from ..services import storage
 from ..services.audit import AuditAction, item_label, record
 
 router = APIRouter(tags=["items"])
@@ -1014,10 +1015,20 @@ async def delete_item(
         details={"item_type": item.item_type},
     )
     if permanent:
-        await db.delete(item)
+        # Attachment, derivation and processing rows cascade with the item,
+        # but their objects don't: collect the keys now, delete them once
+        # the commit has gone through.
+        attachment_ids = (
+            await db.execute(
+                select(Attachment.id).where(Attachment.item_id == item.id)
+            )
+        ).scalars().all()
+        async with storage.delete_attachment_blobs(db, attachment_ids):
+            await db.delete(item)
+            await db.commit()
     else:
         item.deleted_at = datetime.now(UTC)
-    await db.commit()
+        await db.commit()
 
 
 @router.post("/api/items/{item_id}/restore", response_model=ItemResponse)

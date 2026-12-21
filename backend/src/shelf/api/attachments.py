@@ -345,10 +345,11 @@ async def resolve_version(
     return (await current_versions(db, [attachment]))[attachment.id]
 
 
-# Which derivation kinds outrank the original, best first. ``convert`` is
-# last: an OCR or outline pass over a converted upload starts from its
-# rendering, so either one is the better copy.
-_CURRENT_KINDS = ("outline", "ocr", conversion.CONVERT_KIND)
+# Every kind a derivation can have, which is also the order they outrank
+# the original in, best first. ``convert`` is last: an OCR or outline pass
+# over a converted upload starts from its rendering, so either one is the
+# better copy. The worker API refuses any kind not listed here.
+DERIVATION_KINDS = ("outline", "ocr", conversion.CONVERT_KIND)
 
 
 async def current_versions(
@@ -367,7 +368,7 @@ async def current_versions(
         select(AttachmentDerivation)
         .where(
             AttachmentDerivation.attachment_id.in_([a.id for a in attachments]),
-            AttachmentDerivation.kind.in_(_CURRENT_KINDS),
+            AttachmentDerivation.kind.in_(DERIVATION_KINDS),
         )
         .order_by(AttachmentDerivation.created_at.desc())
     )
@@ -376,7 +377,7 @@ async def current_versions(
         # Newest first, so the first of each kind is its latest; a
         # better-ranked kind replaces whatever was picked before it.
         cur = best.get(d.attachment_id)
-        rank = _CURRENT_KINDS.index
+        rank = DERIVATION_KINDS.index
         if cur is None or rank(d.kind) < rank(cur.kind):
             best[d.attachment_id] = d
     return {
@@ -756,30 +757,6 @@ async def delete_attachment(
     att, item = await _resolve_attachment_and_item(
         db, user, attachment_id, SPACE_ROLE_EDITOR
     )
-    # Best-effort: if an object isn't there, drop the row anyway so
-    # the user can recover from a half-done upload. The processing
-    # row + derivation rows cascade via FK; we just have to clean up
-    # the underlying S3 blobs ourselves.
-    derivation_keys = (
-        await db.execute(
-            select(AttachmentDerivation.storage_key).where(
-                AttachmentDerivation.attachment_id == att.id
-            )
-        )
-    ).scalars().all()
-    keys_to_delete = [
-        att.storage_key,
-        storage.original_key(att.storage_key),
-        *derivation_keys,
-    ]
-    for key in keys_to_delete:
-        try:
-            await storage.delete_object(key)
-        except Exception:
-            # The row removal is the user-visible action; logging hooks
-            # land when we wire structlog in the broader observability
-            # pass.
-            pass
     record(
         db,
         user,
@@ -790,5 +767,9 @@ async def delete_attachment(
         label=att.filename,
         details={"item_id": str(item.id)},
     )
-    await db.delete(att)
-    await db.commit()
+    # The processing and derivation rows cascade via FK; the objects are
+    # deleted after the commit, and a missing one doesn't block the row
+    # removal, so a half-done upload can still be cleared away.
+    async with storage.delete_attachment_blobs(db, [att.id]):
+        await db.delete(att)
+        await db.commit()
