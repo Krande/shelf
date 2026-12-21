@@ -92,10 +92,9 @@ async def convert_attachment(attachment_id: str | uuid.UUID) -> None:
     aid = uuid.UUID(str(attachment_id))
     db = get_db()
     att = await db.get_attachment(aid)
-    # Raise rather than skip on both: the job is published inside the
-    # request that creates or completes the row, before its commit, so a
-    # fast worker can get here first. The redelivery a raise buys is
-    # what lets it see the committed row.
+    # Raise rather than skip on both: a job that arrives before the row
+    # is visible (a replica lagging, or a publish racing its commit)
+    # must cost one redelivery, not the job.
     if att is None:
         raise LookupError(f"attachment {aid} not found")
     if att.uploaded_at is None:

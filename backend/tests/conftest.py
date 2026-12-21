@@ -58,6 +58,9 @@ def _as_test_database(url: str) -> str:
 settings.database_url = _as_test_database(settings.database_url)
 # Alembic reads settings via the environment in its own process.
 os.environ["SHELF_DATABASE_URL"] = settings.database_url
+# Off by default; the auth tests sign in through /auth/dev-login. The
+# default public_base_url is localhost, which is where it is allowed.
+settings.dev_login_enabled = True
 
 from shelf.db import engine  # noqa: E402  -- must follow the redirect above
 from shelf.main import app  # noqa: E402  -- imports shelf.db in turn

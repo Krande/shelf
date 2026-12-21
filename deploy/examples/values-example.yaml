@@ -18,6 +18,11 @@ replicaCount: 1
 
 existingSecretName: shelf-config
 
+# Passwordless dev login stays off on a deployment; the API refuses it
+# unless SHELF_PUBLIC_BASE_URL is a localhost URL.
+devLogin:
+  enabled: false
+
 extraEnv:
   - name: SHELF_CORS_ORIGINS
     value: '["https://shelf.example.com"]'

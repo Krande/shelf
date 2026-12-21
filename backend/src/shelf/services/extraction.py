@@ -2,7 +2,8 @@
 
 Sits between the API and the queue: callers hand in an Attachment
 that's just been uploaded, this module decides what the worker should
-do with it and dispatches the job. A PDF goes straight to extraction;
+do with it and returns the job for the caller to dispatch after its
+commit. A PDF goes straight to extraction;
 anything ``services.conversion`` can render goes to the convert worker
 first, which chains into extraction once the PDF exists. The row's
 `extraction_status` is the durable trigger — if NATS isn't reachable
@@ -20,26 +21,29 @@ from . import conversion, queue
 PDF_CONTENT_TYPE = conversion.PDF_CONTENT_TYPE
 
 
-async def mark_and_enqueue(db: AsyncSession, attachment: Attachment) -> None:
-    """Set the row's extraction_status and publish a job when it
-    makes sense.
+async def mark_for_processing(
+    db: AsyncSession, attachment: Attachment
+) -> list[queue.Job]:
+    """Set the row's extraction_status and return the jobs it needs.
 
-    The caller is responsible for the surrounding `await db.commit()`.
-    Doing the row mutation + publish as one helper keeps both code
-    paths (SPA cookie auth + token auth bulk import) in lock-step
-    so a future status value can't drift between them.
+    Only mutates rows; publishes nothing. The caller commits, then
+    hands the result to ``queue.dispatch``: a job published before the
+    commit can reach a worker that does not see the row yet. Keeping
+    the status decision in one helper keeps every upload path (SPA
+    cookie auth, token auth, bulk import) in lock-step so a future
+    status value can't drift between them.
     """
     if conversion.is_pdf(attachment.content_type, attachment.filename):
         attachment.extraction_status = ExtractionStatus.pending.value
-        await queue.publish_extract(attachment.id)
-    elif conversion.is_convertible(attachment):
+        return [queue.Job("extract", attachment.id)]
+    if conversion.is_convertible(attachment):
         # Pending, not skipped: there will be text to extract once the
         # convert worker has produced the PDF and chained the job.
         attachment.extraction_status = ExtractionStatus.pending.value
         await mark_convert_queued(db, attachment)
-        await queue.publish_convert(attachment.id)
-    else:
-        attachment.extraction_status = ExtractionStatus.skipped.value
+        return [queue.Job("convert", attachment.id)]
+    attachment.extraction_status = ExtractionStatus.skipped.value
+    return []
 
 
 async def mark_convert_queued(db: AsyncSession, attachment: Attachment) -> None:

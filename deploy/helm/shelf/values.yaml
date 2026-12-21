@@ -18,10 +18,18 @@ replicaCount: 1
 #   SHELF_REDIS_URL, SHELF_S3_ENDPOINT, SHELF_S3_ENDPOINT_PUBLIC,
 #   SHELF_S3_REGION, SHELF_S3_BUCKET,
 #   SHELF_S3_ACCESS_KEY_ID, SHELF_S3_SECRET_ACCESS_KEY,
-#   SHELF_GOTENBERG_URL, SHELF_DEV_LOGIN_ENABLED, SHELF_CORS_ORIGINS,
+#   SHELF_GOTENBERG_URL, SHELF_CORS_ORIGINS,
 #   SHELF_PREFLIGHT_ENABLED, SHELF_FRAME_ANCESTORS
 # (The issue-reporting token has a Secret of its own: see issueReporting.)
 existingSecretName: ""
+
+# -- Passwordless dev login (/auth/dev-login signs in as any address). The
+# chart always sets SHELF_DEV_LOGIN_ENABLED from this, overriding any value
+# in existingSecretName. Leave it off: the API refuses to start with it on
+# unless SHELF_PUBLIC_BASE_URL is a localhost URL, so it only works for a
+# throwaway instance reached through a port-forward.
+devLogin:
+  enabled: false
 
 # -- Extra environment variables, appended after envFrom (these win on conflict).
 extraEnv: []

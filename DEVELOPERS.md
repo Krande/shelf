@@ -15,7 +15,7 @@ pixi run up                  # everything, in one terminal
 
 `up` starts Postgres + Redis + Gotenberg + an object store and waits on their healthchecks, applies migrations, installs the frontend's `node_modules` if they're missing, then runs the backend (`:8000`) and the vite dev server (`:5173`) side by side with prefixed output. Ctrl-C stops both servers; the containers stay up so the next `up` is quick. `pixi run dev-down` stops those when you're done.
 
-Open http://localhost:5173. `SHELF_DEV_LOGIN_ENABLED` defaults to true, so the login page offers a dev-login form — enter any address and you're in, no identity provider required. It's the same thing as `POST /auth/dev-login`, and `/auth/providers` reports whether it's available so the SPA knows to show it. Turn it off anywhere others can reach it: it mints a session for any email presented.
+Open http://localhost:5173. `up` sets `SHELF_DEV_LOGIN_ENABLED=true` for the backend it launches, so the login page offers a dev-login form — enter any address and you're in, no identity provider required. It's the same thing as `POST /auth/dev-login`, and `/auth/providers` reports whether it's available so the SPA knows to show it. It mints a session for any email presented, so it is off by default, and the API refuses to start with it on unless `SHELF_PUBLIC_BASE_URL` is a localhost URL (`localhost`, `127.0.0.0/8` or `[::1]`). Running `pixi run dev-api` by hand, set it in `backend/.env` (`backend/.env.example` does).
 
 ### Dependencies
 
@@ -82,8 +82,8 @@ pixi run frontend-dev        # http://localhost:5173 (proxies /api and /auth to 
 accounts made through the dev-login form are admins and the Admin tab is there
 to look at. The setting defaults to `user` everywhere else, and deliberately —
 dev login mints a session for any address presented, so defaulting it to
-`admin` would turn "forgot to switch dev login off" into "anyone who can reach
-this is an admin". Set it explicitly in `backend/.env` or the shell to override
+`admin` would turn any instance with dev login on into one where anyone who
+can reach it is an admin. Set it explicitly in `backend/.env` or the shell to override
 what `up` picks.
 
 Like `SHELF_ADMIN_EMAILS` it only ever grants. Env can hand out a role; only the
@@ -251,6 +251,12 @@ so a missing rule breaks them and nothing reaches the server), that the
 browser-facing store endpoint is not plaintext when the app is served over
 HTTPS, and that every OIDC issuer resolves a discovery document.
 
+Two checks look at configuration alone. Dev login is refused unless
+`SHELF_PUBLIC_BASE_URL` is a localhost URL; this one runs first, and also
+with `SHELF_PREFLIGHT_ENABLED=false`. The built-in development
+`SHELF_SESSION_SECRET_KEY` is refused unless dev login is on for such a
+localhost instance.
+
 Failures that look transient - connection refused, timeout, 5xx - are
 retried before giving up, so a dependency that is slow to start does not
 become a crash loop. Configuration faults are not retried.
@@ -258,8 +264,13 @@ become a crash loop. Configuration faults are not retried.
 `/readyz` re-runs the cheap subset per request and is the readiness probe;
 `/health` stays a plain liveness check that never touches a dependency, so
 an outage takes an instance out of rotation rather than restarting it.
+Its `queue` field reports NATS (`connected`, `idle` before the first
+publish, `unreachable`, or `disabled`) without connecting. An unreachable
+queue makes `status` read `degraded` but still answers 200: job state lives
+on the database row, so the instance keeps serving and the jobs wait.
 
-Set `SHELF_PREFLIGHT_ENABLED=false` to start without them.
+Set `SHELF_PREFLIGHT_ENABLED=false` to start without them (the dev-login
+check still runs).
 
 ### Embedding
 

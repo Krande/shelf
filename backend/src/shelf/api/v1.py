@@ -50,7 +50,7 @@ from ..models import (
     ItemCollection,
     Space,
 )
-from ..services import extraction, resolve, storage
+from ..services import extraction, queue, resolve, storage
 from ..services.audit import AuditAction, item_label, record, record_read
 from ..services.storage import attachment_storage_key
 from .attachments import resolve_version
@@ -855,11 +855,12 @@ async def upload(
         created_by=auth.user.id,
     )
     db.add(att)
-    await extraction.mark_and_enqueue(db, att)
+    jobs = await extraction.mark_for_processing(db, att)
     if created_item is not None:
         _audit_item_create(db, auth, created_item)
     _audit_upload(db, auth, item, att)
     await db.commit()
+    await queue.dispatch(jobs)
     await db.refresh(att)
     if created_item is not None:
         await db.refresh(created_item)
@@ -1027,9 +1028,10 @@ async def uploads_complete(
 
     if att.uploaded_at is None:
         att.uploaded_at = _utcnow()
-        await extraction.mark_and_enqueue(db, att)
+        jobs = await extraction.mark_for_processing(db, att)
         _audit_upload(db, auth, item, att)
         await db.commit()
+        await queue.dispatch(jobs)
         await db.refresh(att)
     return att
 
