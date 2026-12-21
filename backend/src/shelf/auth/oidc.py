@@ -68,6 +68,58 @@ def claims_to_subject(claims: dict[str, object], provider: str) -> str | None:
     return fallback if isinstance(fallback, str) and fallback else None
 
 
+class UntrustedEmailConflictError(Exception):
+    """A new (idp, subject) claims the email of an existing account, but
+    the provider has not verified that address.
+
+    Linking on an unverified address would hand the existing account to
+    whoever typed it in at the provider, so the sign-in is refused and
+    nothing is written.
+
+
+    The message names neither address: it goes back to the browser, and
+    echoing the address that matched would confirm which one has an
+    account here.
+    """
+
+    def __init__(self, idp: str) -> None:
+        super().__init__(
+            f"An account with this email address already exists, and {idp} "
+            f"did not confirm that the address is verified. Sign in with the "
+            f"provider already linked to that account, or with a provider "
+            f"that verifies email addresses."
+        )
+        self.idp = idp
+
+
+def _claims_email_verified(value: object) -> bool:
+    """Read `email_verified`, which the standard defines as a boolean.
+
+    Some providers send it as the string "true" instead, so that is
+    accepted too, in any letter case. Everything else (false, "false",
+    a missing claim, numbers, "yes", padded strings) means unverified.
+    """
+    if value is True:
+        return True
+    return isinstance(value, str) and value.lower() == "true"
+
+
+def email_is_trusted(claims: dict[str, object], provider: str) -> bool:
+    """Whether the `email` claim may be used to match an existing account.
+
+    True only for a real address in the claims (not the synthesised
+    fallback from `claims_to_email`) that the provider either marks as
+    verified or is configured to vouch for with `trust_email`.
+    """
+    email = claims.get("email")
+    if not (isinstance(email, str) and "@" in email):
+        return False
+    if _claims_email_verified(claims.get("email_verified")):
+        return True
+    config = provider_config(provider)
+    return config is not None and config.trust_email
+
+
 async def upsert_user_from_claims(
     db: AsyncSession,
     *,
@@ -75,20 +127,29 @@ async def upsert_user_from_claims(
     sub: str,
     email: str,
     display_name: str,
+    email_trusted: bool,
 ) -> User:
     """Map an OIDC identity onto a Shelf User.
 
     Lookup order:
-      1. Exact (idp, sub) match in `identities` → existing user.
+      1. Exact (idp, sub) match in `identities` → existing user, whatever
+         the email claims say now.
       2. Match by email (case-insensitive via CITEXT) → link this idp to
-         that user.
-      3. Otherwise create a fresh User + personal Space, then link.
+         that user, but only when `email_trusted`. An untrusted match
+         raises `UntrustedEmailConflictError` and writes nothing.
+      3. Otherwise create a fresh User + personal Space, then link. The
+         user stores the claimed email only when `email_trusted`; an
+         untrusted one gets the per-(idp, sub) placeholder from
+         `fallback_email` instead. Stored, an unverified address would be
+         matched by step 2 when its real owner later signs in with it
+         verified, and they would be linked onto the account of whoever
+         typed it first. If the placeholder itself is already taken (only
+         possible if someone created that address by hand), the sign-in
+         is refused like an untrusted match rather than linked onto it.
 
-    Email-based linking is convenient for the single-user case and for
-    moving from dev-login to OIDC without losing the existing user. In
-    a multi-tenant deployment with untrusted email claims it would
-    deserve a second look — providers like Authentik / Entra do verify
-    email, so it's safe enough for Phase 1/2.
+    Email-based linking is what lets a pre-provisioned or dev-login user
+    keep their account on first OIDC sign-in, and lets one person use
+    several providers without ending up with two User rows.
     """
     identity = (
         await db.execute(
@@ -108,9 +169,19 @@ async def upsert_user_from_claims(
         await db.execute(select(User).where(User.email == email))
     ).scalar_one_or_none()
 
+    if user is not None and not email_trusted:
+        raise UntrustedEmailConflictError(idp)
+
     if user is None:
+        stored_email = email if email_trusted else fallback_email(idp, sub)
+        if stored_email != email:
+            taken = (
+                await db.execute(select(User.id).where(User.email == stored_email))
+            ).scalar_one_or_none()
+            if taken is not None:
+                raise UntrustedEmailConflictError(idp)
         user = await create_user_with_personal_space(
-            db, email=email, display_name=display_name
+            db, email=stored_email, display_name=display_name
         )
 
     db.add(Identity(user_id=user.id, idp=idp, subject=sub))
@@ -119,17 +190,26 @@ async def upsert_user_from_claims(
     return user
 
 
+def fallback_email(idp: str, sub: str) -> str:
+    """The stable placeholder address for an (idp, sub) pair.
+
+    Under the reserved `.local` suffix, so it never belongs to anyone,
+    and it never comes from a claim, so no other sign-in can present it.
+    """
+    return f"{sub}@{idp}.local"
+
+
 def claims_to_email(claims: dict[str, object], idp: str, sub: str) -> str:
     """Pull an email out of OIDC userinfo claims, with a stable fallback.
 
     Most providers send `email`. If they don't (rare for OIDC; some
     minimal setups omit it), synthesise a stable per-(idp, sub) string
-    so the User row still has a unique value. The user can update later.
+    so the User row still has a unique value.
     """
     email = claims.get("email")
     if isinstance(email, str) and "@" in email:
         return email
-    return f"{sub}@{idp}.local"
+    return fallback_email(idp, sub)
 
 
 def claims_to_display_name(claims: dict[str, object], email: str) -> str:

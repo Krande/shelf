@@ -378,16 +378,38 @@ SHELF_OIDC_PROVIDERS='[{"name":"authentik","issuer":"https://authentik.example.c
 
 Register the redirect URI as `{SHELF_PUBLIC_BASE_URL}/auth/callback/{name}`, where `name` is the provider's label in the JSON above — so the example needs `https://shelf.example.com/auth/callback/authentik`. On first login shelf creates the user, the identity record, and a personal space; later logins match on `(idp, subject)`, so a user keeps their library if their email changes.
 
+A first login whose email matches an existing account (one pre-provisioned by an
+admin, created by another provider, or by dev login) is linked onto that account
+only if the email is trusted: the provider sends `email_verified` as the boolean
+`true` or the string `"true"` (any letter case; any other value, or no claim,
+means unverified), or the provider is configured with
+`trust_email`. Otherwise the sign-in is refused with `409 Conflict`, and nothing
+is linked or created. The user can still sign in with the provider already linked
+to that account. Without this check, anyone who can enter an unverified address
+at a provider could sign in to that address's account.
+
+A first login with an untrusted email that matches no account still creates one,
+but with a placeholder address, `<subject>@<provider name>.local`, instead of the
+claimed one. Storing an unverified address would let whoever entered it first
+keep the account that its real owner is linked onto later, once they sign in
+with the address verified. The placeholder is what the account shows, what
+`grant-admin` and adding a space member by email have to use, and what
+`SHELF_ADMIN_EMAILS` would have to list (it never matches, since the placeholder
+is never a trusted claim). So **on a provider that doesn't send `email_verified`,
+set `trust_email` if it is safe to do so (see below), or its users get
+placeholder addresses.**
+
 ### Per-provider tuning
 
-Two optional fields exist for providers that deviate from the common case. Both
+Three optional fields exist for providers that deviate from the common case. Both
 default to what a standards-compliant provider expects, so Authentik, Keycloak,
-Google and most others need neither.
+Google and most others need none of them.
 
 | Field | Default | Set it when |
 |---|---|---|
 | `subject_claim` | `sub` | the provider's `sub` isn't stable for a user across applications |
 | `link_prompt` | `select_account` | the provider doesn't implement that `prompt` value |
+| `trust_email` | `false` | the provider never sends `email_verified`, but every address it issues is guaranteed to belong to the user |
 
 **`subject_claim`** picks the claim shelf keys identities on. Azure AD / Entra
 needs `"oid"`: its `sub` is pairwise — a different value per application
@@ -397,7 +419,7 @@ while `oid` is stable across the tenant.
 Changing this on a running instance changes what gets matched in `identities`,
 so existing users arrive as a new `(idp, subject)` pair. They're re-linked by
 email on next login and keep their library, as long as the address still
-matches.
+matches and is trusted (see `trust_email`).
 
 **`link_prompt`** is the `prompt` sent when adding a second account. The default
 `select_account` is standard OIDC and makes the provider show its account
@@ -407,6 +429,15 @@ implement it returns `account_selection_required` — shelf reports that with th
 fix in the message. Set `"login"` there instead (universally supported; forces
 re-authentication so a different account can be entered), or `""` to send no
 prompt.
+
+**`trust_email`** treats the provider's `email` claim as verified even without
+`email_verified: true`. That claim decides email-based account linking and
+`SHELF_ADMIN_EMAILS`, so enable it only for a provider whose users cannot set an
+address they don't own, such as a directory that only admins can edit. On a
+provider where users can type any address, enabling it lets anyone sign in to
+any existing account by entering its address. Without it, an address the
+provider doesn't mark as verified is never stored: those users get a
+placeholder address instead.
 
 ```
 # A provider on the defaults needs nothing extra:
@@ -425,7 +456,9 @@ Behind a reverse proxy, uvicorn needs `--proxy-headers --forwarded-allow-ips='*'
 ## Admins
 
 A fresh instance has no admin. Name yourself in `SHELF_ADMIN_EMAILS` and log in;
-the role is granted on login and then lives in the database, so removing the
+over OIDC the address has to be trusted (`email_verified: true`, or `trust_email`
+on the provider), otherwise the login succeeds without the role. The role is
+granted on login and then lives in the database, so removing the
 address later doesn't take it away. `pixi run grant-admin <email>` does the same
 to an existing user without a restart, and `--revoke` reverses it. The last
 remaining admin can't be demoted through the UI, so an instance can't lock
