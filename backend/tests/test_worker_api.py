@@ -14,15 +14,18 @@ Covers:
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from obstore.store import MemoryStore
 
 from shelf.auth.tokens import mint
 from shelf.db import session_factory
-from shelf.models import ApiToken, AttachmentProcessing, User
+from shelf.models import ApiToken, AttachmentDerivation, AttachmentProcessing, User
+from shelf.services import storage
 
 
 async def _login(client: AsyncClient, email: str = "alice@example.com") -> str:
@@ -341,3 +344,125 @@ async def test_http_backend_round_trips_against_real_endpoints(
     assert proc.ocr_status == "done"
     assert proc.progress_done is None
     assert proc.progress_total is None
+
+
+# ── Derivation writes ───────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def memory_store(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Keeps attachment setup off the network: /complete HEADs the object."""
+    storage._store = MemoryStore()
+
+    async def fake_presign(key: str, **_: object) -> str:
+        return f"https://memory/{key}"
+
+    monkeypatch.setattr(storage, "presign_upload", fake_presign)
+    yield
+    storage.reset_store()
+
+
+async def _storage_key(token: str, client: AsyncClient, att_id: str) -> str:
+    r = await client.get(
+        f"/api/v1/worker/attachments/{att_id}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert r.status_code == 200, r.text
+    return str(r.json()["storage_key"])
+
+
+async def _post_derivation(
+    client: AsyncClient, token: str, att_id: str, kind: str, storage_key: str
+) -> Any:
+    return await client.post(
+        f"/api/v1/worker/derivations/{att_id}",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "kind": kind,
+            "storage_key": storage_key,
+            "parent_storage_key": "unused",
+            "engine": "test/1",
+        },
+    )
+
+
+@pytest.mark.usefixtures("memory_store")
+async def test_worker_derivation_under_own_key_is_stored(
+    client: AsyncClient,
+) -> None:
+    token = await _mint_worker_token()
+    att = await _make_pdf_attachment(client, await _login(client))
+    key = await _storage_key(token, client, att["id"])
+    assert key.startswith("spaces/")
+    derived = storage.derived_key(key, "ocr")
+
+    r = await _post_derivation(client, token, att["id"], "ocr", derived)
+    assert r.status_code == 201, r.text
+    assert r.json()["storage_key"] == derived
+
+
+@pytest.mark.usefixtures("memory_store")
+async def test_worker_derivation_rejects_foreign_space_key(
+    client: AsyncClient,
+) -> None:
+    token = await _mint_worker_token()
+    other = await _make_pdf_attachment(client, await _login(client, "b@example.com"))
+    other_key = await _storage_key(token, client, other["id"])
+    att = await _make_pdf_attachment(client, await _login(client, "a@example.com"))
+    assert other_key.split("/")[1] != (await _storage_key(token, client, att["id"])).split("/")[1]
+
+    for foreign in (other_key, storage.derived_key(other_key, "ocr")):
+        r = await _post_derivation(client, token, att["id"], "ocr", foreign)
+        assert r.status_code == 400, (foreign, r.text)
+    await _assert_no_derivations(att["id"])
+
+
+@pytest.mark.usefixtures("memory_store")
+async def test_worker_derivation_rejects_traversal_key(
+    client: AsyncClient,
+) -> None:
+    token = await _mint_worker_token()
+    other = await _make_pdf_attachment(client, await _login(client, "b@example.com"))
+    other_key = await _storage_key(token, client, other["id"])
+    att = await _make_pdf_attachment(client, await _login(client, "a@example.com"))
+    key = await _storage_key(token, client, att["id"])
+    depth = key.count("/") + 2  # past "<key>/derived/"
+
+    for bad in (
+        storage.derived_prefix(key) + "../../../" + "x.pdf",
+        storage.derived_prefix(key) + "../" * depth + other_key,
+        storage.derived_prefix(key),
+    ):
+        r = await _post_derivation(client, token, att["id"], "ocr", bad)
+        assert r.status_code == 400, (bad, r.text)
+    await _assert_no_derivations(att["id"])
+
+
+@pytest.mark.usefixtures("memory_store")
+async def test_worker_derivation_rejects_unknown_kind(
+    client: AsyncClient,
+) -> None:
+    token = await _mint_worker_token()
+    att = await _make_pdf_attachment(client, await _login(client))
+    key = await _storage_key(token, client, att["id"])
+
+    r = await _post_derivation(
+        client, token, att["id"], "unknown", storage.derived_key(key, "unknown")
+    )
+    assert r.status_code == 400, r.text
+    assert "unknown" in r.json()["detail"]
+    await _assert_no_derivations(att["id"])
+
+
+async def _assert_no_derivations(att_id: str) -> None:
+    async with session_factory() as db:
+        from sqlalchemy import select
+
+        rows = (
+            await db.execute(
+                select(AttachmentDerivation).where(
+                    AttachmentDerivation.attachment_id == uuid.UUID(att_id)
+                )
+            )
+        ).scalars().all()
+    assert rows == []

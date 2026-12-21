@@ -47,8 +47,9 @@ from ..models import (
     AttachmentDerivation,
     AttachmentProcessing,
 )
-from ..services import issue_reporting
+from ..services import issue_reporting, storage
 from ..services.failure_report import MESSAGE_CAP, STACK_CAP, FailureReport
+from .attachments import DERIVATION_KINDS
 
 router = APIRouter(tags=["worker"], prefix="/api/v1/worker")
 
@@ -285,6 +286,36 @@ class WorkerDerivationCreate(BaseModel):
     engine: str
 
 
+def _check_derivation(att: Attachment, payload: WorkerDerivationCreate) -> None:
+    """Refuse a derivation that could point outside its own attachment.
+
+    The key is served to anyone who can read the attachment (download with
+    ``version=``), so a key naming another space's object would hand that
+    object out. Workers always write ``storage.derived_key(att.storage_key,
+    kind)``; anything not under that prefix, or with a ``..`` segment a
+    store might resolve, is rejected. That prefix sits inside the space's
+    own ``spaces/{space_id}/`` tree, and still matches attachments stored
+    under the older flat layout.
+    """
+    if payload.kind not in DERIVATION_KINDS:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"Unknown derivation kind {payload.kind!r}; "
+            f"expected one of {', '.join(DERIVATION_KINDS)}",
+        )
+    prefix = storage.derived_prefix(att.storage_key)
+    key = payload.storage_key
+    if (
+        not key.startswith(prefix)
+        or len(key) == len(prefix)
+        or ".." in key.split("/")
+    ):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"storage_key must be under {prefix!r} with no '..' segment",
+        )
+
+
 @router.post(
     "/derivations/{attachment_id}",
     response_model=WorkerDerivationDTO,
@@ -304,6 +335,7 @@ async def create_derivation(
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "Attachment not found"
         )
+    _check_derivation(att, payload)
     row = AttachmentDerivation(
         attachment_id=attachment_id,
         kind=payload.kind,

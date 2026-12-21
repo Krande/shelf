@@ -224,16 +224,11 @@ async def cleanup_orphan_attachments(
         )
     ).scalars().all()
 
-    deleted = 0
-    for att in rows:
-        # Best-effort object delete: most pending rows will have no
-        # body in the bucket (that's why they're pending), so 404
-        # from the storage backend is expected.
-        try:
-            await storage.delete_object(att.storage_key)
-        except Exception:
-            pass
-        await db.delete(att)
-        deleted += 1
-    await db.commit()
+    # Most pending rows have no body in the bucket (that's why they're
+    # pending), so a failed object delete is expected and only logged.
+    async with storage.delete_attachment_blobs(db, [a.id for a in rows]):
+        for att in rows:
+            await db.delete(att)
+        await db.commit()
+    deleted = len(rows)
     return OrphanCleanupResult(deleted=deleted)
