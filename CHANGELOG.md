@@ -1,6 +1,19 @@
 # CHANGELOG
 
 
+## v0.20.1 (2026-12-21)
+
+### Bug Fixes
+
+- Delete attachment objects on permanent item delete; confine worker derivation keys
+  ([#36](https://github.com/Krande/shelf/pull/36),
+  [`2aea453`](https://github.com/Krande/shelf/commit/2aea453646b533ce888bc13411ea5e325f8da5af))
+
+- Publish processing jobs after commit; make dev login opt-in
+  ([#35](https://github.com/Krande/shelf/pull/35),
+  [`1529105`](https://github.com/Krande/shelf/commit/152910529e2d006d2f0dc62e42637704faaf02ba))
+
+
 ## v0.20.0 (2026-12-20)
 
 ### Chores
