@@ -31,8 +31,8 @@ app.kubernetes.io/name: {{ include "shelf.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
-{{/* Reusable env block: envFrom (secret) + .Values.nats.url +
-.Values.extraEnv. The nats.url value flows in through `env` so it's
+{{/* Reusable env block: envFrom (secret) + SHELF_DEV_LOGIN_ENABLED +
+.Values.nats.url + .Values.extraEnv. The nats.url value flows in through `env` so it's
 visible without a Secret round-trip; secrets remain reserved for
 credentials. */}}
 {{/*
@@ -53,8 +53,12 @@ envFrom:
   - secretRef:
       name: {{ $v.existingSecretName }}
 {{- end }}
-{{- if or $v.nats.url $v.gotenberg.enabled $v.frameAncestors $v.extraEnv $irToken $irHosts }}
+{{- /* SHELF_DEV_LOGIN_ENABLED is always set, so a value left in
+existingSecretName cannot turn it on: env wins over envFrom. The API
+refuses to start with it on unless SHELF_PUBLIC_BASE_URL is localhost. */}}
 env:
+  - name: SHELF_DEV_LOGIN_ENABLED
+    value: {{ if eq (toString (($v.devLogin | default dict).enabled)) "true" }}"true"{{ else }}"false"{{ end }}
 {{- if $v.nats.url }}
   - name: SHELF_NATS_URL
     value: {{ $v.nats.url | quote }}
@@ -80,6 +84,5 @@ env:
 {{- end }}
 {{- with $v.extraEnv }}
 {{- toYaml . | nindent 2 }}
-{{- end }}
 {{- end }}
 {{- end -}}

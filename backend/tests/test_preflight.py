@@ -195,19 +195,132 @@ async def test_dev_session_secret_rejected_outside_dev(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(settings, "dev_login_enabled", False)
+    monkeypatch.setattr(settings, "public_base_url", "http://localhost:8000")
     monkeypatch.setattr(settings, "session_secret_key", preflight.DEV_SESSION_SECRET)
 
     with pytest.raises(preflight.PreflightError, match="development value"):
         await preflight.check_session_secret()
 
 
-async def test_dev_session_secret_allowed_with_dev_login(
+async def test_dev_session_secret_allowed_on_local_dev_instance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(settings, "dev_login_enabled", True)
+    monkeypatch.setattr(settings, "public_base_url", "http://localhost:8000")
     monkeypatch.setattr(settings, "session_secret_key", preflight.DEV_SESSION_SECRET)
 
-    assert "skipped" in await preflight.check_session_secret()
+    assert "local dev" in await preflight.check_session_secret()
+
+
+async def test_dev_session_secret_rejected_on_public_host_with_dev_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dev login being on must not wave the built-in secret through."""
+    monkeypatch.setattr(settings, "dev_login_enabled", True)
+    monkeypatch.setattr(settings, "public_base_url", "https://app.example.com")
+    monkeypatch.setattr(settings, "session_secret_key", preflight.DEV_SESSION_SECRET)
+
+    with pytest.raises(preflight.PreflightError, match="development value"):
+        await preflight.check_session_secret()
+
+
+async def test_generated_session_secret_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "dev_login_enabled", False)
+    monkeypatch.setattr(settings, "public_base_url", "https://app.example.com")
+    monkeypatch.setattr(settings, "session_secret_key", "0" * 64)
+
+    assert await preflight.check_session_secret() == "set"
+
+
+# ── dev login ────────────────────────────────────────────────────────────────
+
+
+def test_dev_login_is_off_by_default() -> None:
+    from shelf.config import Settings
+
+    assert Settings.model_fields["dev_login_enabled"].default is False
+
+
+async def test_dev_login_off_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "dev_login_enabled", False)
+    monkeypatch.setattr(settings, "public_base_url", "https://app.example.com")
+
+    assert await preflight.check_dev_login() == "disabled"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost:8000",
+        "http://LOCALHOST:5173/",
+        "http://127.0.0.1:8000",
+        "http://127.0.0.2",
+        "http://[::1]:8000",
+    ],
+)
+async def test_dev_login_allowed_on_localhost(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    monkeypatch.setattr(settings, "dev_login_enabled", True)
+    monkeypatch.setattr(settings, "public_base_url", url)
+
+    assert "enabled" in await preflight.check_dev_login()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://app.example.com",
+        "http://10.0.0.5:8000",
+        "http://0.0.0.0:8000",
+        "http://localhost.example.com",
+        "http://127.0.0.1.example.com",
+        "",
+        "localhost:8000",
+    ],
+)
+async def test_dev_login_refused_on_public_host(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    monkeypatch.setattr(settings, "dev_login_enabled", True)
+    monkeypatch.setattr(settings, "public_base_url", url)
+
+    with pytest.raises(preflight.PreflightError, match="SHELF_DEV_LOGIN_ENABLED"):
+        await preflight.check_dev_login()
+
+
+async def test_dev_login_refusal_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused setting fails at once; a restart cannot fix it."""
+    monkeypatch.setattr(settings, "dev_login_enabled", True)
+    monkeypatch.setattr(settings, "public_base_url", "https://app.example.com")
+    monkeypatch.setattr(settings, "preflight_retries", 5)
+    monkeypatch.setattr(settings, "preflight_retry_delay_seconds", 60)
+
+    with pytest.raises(preflight.PreflightError, match="dev_login_enabled"):
+        await preflight._retrying("dev-login", preflight.check_dev_login)
+
+
+async def test_dev_login_checked_before_dependencies() -> None:
+    assert preflight.STARTUP_CHECKS[0] == ("dev-login", preflight.check_dev_login)
+
+
+async def test_dev_login_refused_even_with_preflight_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skipping the dependency checks must not unlock dev login."""
+    from shelf.main import app
+
+    monkeypatch.setattr(settings, "preflight_enabled", False)
+    monkeypatch.setattr(settings, "dev_login_enabled", True)
+    monkeypatch.setattr(settings, "public_base_url", "https://app.example.com")
+
+    with pytest.raises(preflight.PreflightError, match="dev_login_enabled"):
+        async with app.router.lifespan_context(app):
+            pass
 
 
 # ── retry policy ─────────────────────────────────────────────────────────────

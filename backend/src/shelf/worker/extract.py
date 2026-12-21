@@ -62,12 +62,14 @@ async def extract_attachment(attachment_id: str | uuid.UUID) -> None:
     aid = uuid.UUID(str(attachment_id))
     async with session_factory() as db:
         att = await db.get(Attachment, aid)
+        # Raise rather than skip: acking here would drop the job for a
+        # row whose commit isn't visible yet, leaving it pending for
+        # good. The runner naks with a delay and gives up after its
+        # delivery cap, so a row that really is gone ends there.
         if att is None:
-            log.warning("attachment %s not found; skipping", aid)
-            return
+            raise LookupError(f"attachment {aid} not found")
         if att.uploaded_at is None:
-            log.warning("attachment %s not marked uploaded; skipping", aid)
-            return
+            raise LookupError(f"attachment {aid} not marked uploaded yet")
         base_key = await conversion.pdf_base_key(db, att)
         if base_key is None:
             if conversion.is_convertible(att):

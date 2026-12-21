@@ -22,6 +22,7 @@ would otherwise exercise.
 
 import asyncio
 import functools
+import ipaddress
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -287,16 +288,56 @@ async def check_oidc_providers() -> str:
     return f"discovery resolved for {', '.join(resolved)}"
 
 
-async def check_session_secret() -> str:
-    """Refuse to run a real deployment on the documented dev secret."""
-    if settings.dev_login_enabled:
-        return "skipped (dev login enabled)"
-    if settings.session_secret_key == DEV_SESSION_SECRET:
+def _is_loopback_url(url: str) -> bool:
+    """True when `url` names localhost or a loopback address.
+
+    Only the literal name `localhost`, 127.0.0.0/8 and ::1 count. Anything
+    else - a LAN address, a hostname that happens to resolve locally - is
+    treated as reachable by other people.
+    """
+    host = urlparse(url).hostname
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+async def check_dev_login() -> str:
+    """Refuse dev login on anything but a localhost instance.
+
+    /auth/dev-login signs in as any user by email alone, with no password
+    and no identity provider. Configuration only, so it never retries.
+    """
+    if not settings.dev_login_enabled:
+        return "disabled"
+    if not _is_loopback_url(settings.public_base_url):
         raise PreflightError(
-            "session_secret_key is still the built-in development value; "
-            "set it to a generated secret"
+            "dev_login_enabled is true but public_base_url "
+            f"{settings.public_base_url!r} is not a localhost URL - dev login "
+            "signs in as any user without a password. Set "
+            "SHELF_DEV_LOGIN_ENABLED=false"
         )
-    return "set"
+    return f"enabled (local instance at {settings.public_base_url})"
+
+
+async def check_session_secret() -> str:
+    """Refuse to run a real deployment on the documented dev secret.
+
+    Only a local dev instance - dev login on, served from localhost - may
+    keep the built-in value.
+    """
+    if settings.session_secret_key != DEV_SESSION_SECRET:
+        return "set"
+    if settings.dev_login_enabled and _is_loopback_url(settings.public_base_url):
+        return "built-in development value (local dev instance)"
+    raise PreflightError(
+        "session_secret_key is still the built-in development value; "
+        "set it to a generated secret"
+    )
 
 
 # Cheap and side-effect-free enough to re-run on every readiness probe.
@@ -305,7 +346,10 @@ READINESS_CHECKS: tuple[tuple[str, Check], ...] = (
     ("object-store", check_object_store),
 )
 
+# Configuration-only checks run first, so a refused setting fails at once
+# instead of after the retries spent waiting on a slow dependency.
 STARTUP_CHECKS: tuple[tuple[str, Check], ...] = (
+    ("dev-login", check_dev_login),
     *READINESS_CHECKS,
     ("browser-upload", check_browser_upload),
     ("oidc", check_oidc_providers),
@@ -339,6 +383,7 @@ async def run_readiness_checks() -> list[CheckResult]:
 __all__ = [
     "CheckResult",
     "PreflightError",
+    "check_dev_login",
     "run_readiness_checks",
     "run_startup_checks",
 ]

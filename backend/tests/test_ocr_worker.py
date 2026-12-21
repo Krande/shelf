@@ -173,7 +173,7 @@ async def test_ocr_run_returning_none_means_cancelled(
     att = await _make_pdf_attachment(client, slug, b"original")
 
     # Patch publish_extract *after* the upload-completion flow so
-    # that publish (from mark_and_enqueue) doesn't pollute captured.
+    # that publish (from mark_for_processing) doesn't pollute captured.
     captured: list[uuid.UUID] = []
 
     async def fake_publish_extract(aid: uuid.UUID) -> bool:

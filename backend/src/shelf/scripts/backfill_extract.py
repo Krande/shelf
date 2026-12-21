@@ -41,7 +41,7 @@ async def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    # We touch publish_extract directly rather than mark_and_enqueue —
+    # We touch publish_extract directly rather than mark_for_processing —
     # we don't want to overwrite a worker-set status (e.g. `failed`)
     # for a row that has already been processed once. Selecting only
     # the "needs work" rows here is the durable filter.

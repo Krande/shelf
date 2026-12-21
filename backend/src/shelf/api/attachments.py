@@ -46,7 +46,7 @@ from ..models import (
     Space,
     User,
 )
-from ..services import conversion, extraction, resolve, storage
+from ..services import conversion, extraction, queue, resolve, storage
 from ..services.audit import AuditAction, record, record_read
 from ..services.storage import attachment_storage_key
 from .items import user_names
@@ -703,7 +703,7 @@ async def complete_attachment(
                 "size_bytes": att.size_bytes,
             },
         )
-        await extraction.mark_and_enqueue(db, att)
+        jobs = await extraction.mark_for_processing(db, att)
         # Eagerly snapshot the just-uploaded blob to its `.original`
         # sibling so any later worker rewrite (OCR, future passes) is
         # reversible. PDF-only — non-PDFs aren't mutated by any worker
@@ -739,6 +739,7 @@ async def complete_attachment(
                     )
                 )
         await db.commit()
+        await queue.dispatch(jobs)
         await db.refresh(att)
     return (await attachment_responses(db, [att]))[0]
 

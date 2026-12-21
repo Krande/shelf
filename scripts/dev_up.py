@@ -967,6 +967,14 @@ def main() -> int:
     # frontend doesn't leave a stale allowlist behind either way.
     api_env.setdefault("SHELF_CORS_ORIGINS", f'["http://localhost:{web_port}"]')
 
+    # Dev login is off unless asked for, and a fresh checkout has no OIDC
+    # provider, so without this the login page would offer no way in at
+    # all. setdefault, so SHELF_DEV_LOGIN_ENABLED=false in the shell still
+    # wins. The API refuses it unless SHELF_PUBLIC_BASE_URL is a localhost
+    # URL, which the default is.
+    api_env.setdefault("SHELF_DEV_LOGIN_ENABLED", "true")
+    _note(f"Dev login: {api_env['SHELF_DEV_LOGIN_ENABLED']} (SHELF_DEV_LOGIN_ENABLED)")
+
     # A fresh checkout has no OIDC provider and therefore no way to reach
     # SHELF_ADMIN_EMAILS, so every dev-login account would be a plain user
     # and the Admin tab would never appear. Local dev is exactly where you

@@ -92,14 +92,17 @@ class Settings(BaseSettings):
     session_cookie_name: str = "shelf_session"
     session_cookie_secure: bool = False
 
-    dev_login_enabled: bool = True
+    # /auth/dev-login: sign in as any address, no password, no identity
+    # provider. Off unless asked for; `pixi run up` turns it on for the
+    # backend it launches. Startup refuses it unless public_base_url is a
+    # localhost URL (see preflight.check_dev_login).
+    dev_login_enabled: bool = False
 
     # Role handed to accounts that sign in through /auth/dev-login.
     #
-    # Defaults to "user", and deliberately so: dev_login_enabled is on by
-    # default, and an instance that forgot to turn it off already mints a
-    # session for any address presented. Making those sessions admin by
-    # default would turn that footgun into an instant-admin one.
+    # Defaults to "user", and deliberately so: an instance with dev login
+    # on mints a session for any address presented. Making those sessions
+    # admin by default would turn that into an instant-admin one.
     #
     # `pixi run up` sets this to "admin" for the backend it launches, so a
     # fresh checkout can actually reach the Admin tab without hand-editing

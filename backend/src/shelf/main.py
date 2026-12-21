@@ -38,8 +38,13 @@ from .api import (
 from .config import settings
 from .failure_capture import FailureCaptureMiddleware
 from .frame_ancestors import FrameAncestorsMiddleware
-from .preflight import PreflightError, run_readiness_checks, run_startup_checks
-from .services import issue_reporting
+from .preflight import (
+    PreflightError,
+    check_dev_login,
+    run_readiness_checks,
+    run_startup_checks,
+)
+from .services import issue_reporting, queue
 
 logger = logging.getLogger(__name__)
 
@@ -53,12 +58,17 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     container that exits with the reason in its logs is far easier to
     diagnose than one that serves 200s and fails in a browser.
     """
-    if settings.preflight_enabled:
-        try:
+    try:
+        if settings.preflight_enabled:
             await run_startup_checks()
-        except PreflightError as exc:
-            logger.error("preflight failed: %s", exc)
-            raise
+        else:
+            # Configuration only, no dependency to wait on: turning the
+            # dependency checks off must not also allow dev login on a
+            # public host.
+            await check_dev_login()
+    except PreflightError as exc:
+        logger.error("preflight failed: %s", exc)
+        raise
     # Posts queued failures to the tracker when an admin has turned issue
     # reporting on; idles (one settings read per pass) when it is off.
     stop, poster = issue_reporting.start_poster()
@@ -67,6 +77,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     finally:
         stop.set()
         await poster
+        await queue.close()
 
 
 app = FastAPI(title="Shelf", version=__version__, lifespan=lifespan)
@@ -144,10 +155,16 @@ async def readyz() -> JSONResponse:
         return JSONResponse(
             {"status": "unready", "detail": str(exc)}, status_code=503
         )
+    # The queue is reported but never fails readiness: the database row
+    # is the durable signal for background work, so an instance without
+    # NATS still serves every request; jobs wait for a rescan or the
+    # backfill script.
+    nats = queue.status()
     return JSONResponse(
         {
-            "status": "ok",
+            "status": "degraded" if nats == "unreachable" else "ok",
             "checks": {r.name: r.detail for r in results},
+            "queue": nats,
         }
     )
 
