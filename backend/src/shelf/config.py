@@ -23,8 +23,27 @@ class OIDCProvider(BaseModel):
     # Changing this on a live instance changes what gets matched in
     # `identities`, so existing users arrive as a new (idp, subject) pair
     # and are re-linked by the email fallback in `upsert_user_from_claims`
-    # — they keep their library as long as the address still matches.
+    # — they keep their library as long as the address still matches and
+    # the email is trusted (see `trust_email`).
     subject_claim: str = "sub"
+
+    # Treat this provider's `email` claim as verified even when it does
+    # not send `email_verified: true`.
+    #
+    # The email claim is what links a new (idp, subject) onto an existing
+    # account and what SHELF_ADMIN_EMAILS matches against, so an address
+    # the provider never verified must not be allowed to do either: anyone
+    # able to set an arbitrary unverified address at the provider would
+    # otherwise sign in as that account, or as an admin. By default only
+    # `email_verified` set to `true`, or to the string "true" in any
+    # letter case, counts.
+    #
+    # Set this only for a provider that guarantees every address it
+    # issues belongs to the user (a directory the users cannot edit) but
+    # omits the claim. Without it, users of such a provider are created
+    # with a `<sub>@<name>.local` placeholder instead of their address,
+    # since an unverified address is never stored on a user.
+    trust_email: bool = False
 
     # `prompt` sent when linking a second account (/auth/link/{provider}).
     #

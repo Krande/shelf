@@ -142,10 +142,12 @@ async def create_user(
     The row is created with no `Identity` attached. When they do sign in,
     `upsert_user_from_claims` finds them by email — `users.email` is
     CITEXT, so case doesn't matter — and links the provider identity onto
-    this row rather than making a second account. That match is on the
-    address alone, so an address that doesn't match what the provider
-    sends leaves a stray empty account behind; nothing breaks, but it's
-    worth typing carefully.
+    this row rather than making a second account. The match needs the
+    provider to vouch for the address (`email_verified`, or the
+    provider's `trust_email`); otherwise that sign-in is refused with
+    409. It is on the address alone, so an address that doesn't match what
+    the provider sends leaves a stray empty account behind; nothing
+    breaks, but it's worth typing carefully.
     """
     email = _clean_email(payload.email)
 

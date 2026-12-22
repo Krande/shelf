@@ -57,7 +57,8 @@ def test_claims_to_display_name_falls_back_to_email_local_part() -> None:
 
 async def test_upsert_creates_user_identity_and_personal_space(db: AsyncSession) -> None:
     user = await upsert_user_from_claims(
-        db, idp="authentik", sub="auth-1", email="alice@example.com", display_name="Alice"
+        db, idp="authentik", sub="auth-1", email="alice@example.com", display_name="Alice",
+        email_trusted=True,
     )
     assert user.email == "alice@example.com"
 
@@ -77,10 +78,12 @@ async def test_upsert_creates_user_identity_and_personal_space(db: AsyncSession)
 
 async def test_upsert_returns_existing_user_for_known_identity(db: AsyncSession) -> None:
     first = await upsert_user_from_claims(
-        db, idp="authentik", sub="auth-1", email="alice@example.com", display_name="Alice"
+        db, idp="authentik", sub="auth-1", email="alice@example.com", display_name="Alice",
+        email_trusted=True,
     )
     second = await upsert_user_from_claims(
-        db, idp="authentik", sub="auth-1", email="alice@example.com", display_name="Different"
+        db, idp="authentik", sub="auth-1", email="alice@example.com", display_name="Different",
+        email_trusted=True,
     )
     assert first.id == second.id
 
@@ -103,7 +106,8 @@ async def test_upsert_links_existing_user_by_email_on_first_login(db: AsyncSessi
     await db.refresh(seed)
 
     linked = await upsert_user_from_claims(
-        db, idp="authentik", sub="auth-bob", email="bob@example.com", display_name="Bob"
+        db, idp="authentik", sub="auth-bob", email="bob@example.com", display_name="Bob",
+        email_trusted=True,
     )
     assert linked.id == seed.id
 
