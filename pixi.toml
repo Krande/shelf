@@ -197,9 +197,9 @@ python = ">=3.12,<3.13"
 # conda-forge ships the bindings (playwright-python) and the Node driver they
 # talk to (playwright) as two packages without tying their versions, and a
 # mismatched pair fails at launch with "timeout: expected float, got
-# undefined" — so both are pinned to the same minor. Move them together.
-playwright-python = "1.62.*"
-playwright = "1.62.*"
+# undefined" — so both are pinned to the exact same version. Move them together.
+playwright-python = "==1.66.1"
+playwright = "==1.66.1"
 # Draws the demo PDFs the stories seed, with exact font metrics so a seeded
 # highlight lands on its phrase.
 reportlab = "*"
