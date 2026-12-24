@@ -26,9 +26,11 @@ from starlette.requests import Request
 
 from ..auth.deps import SessionCookie, read_session
 from ..auth.oidc import (
+    UntrustedEmailConflictError,
     claims_to_display_name,
     claims_to_email,
     claims_to_subject,
+    email_is_trusted,
     is_known_provider,
     oauth,
     provider_config,
@@ -235,10 +237,26 @@ async def callback(
     email = claims_to_email(claims, idp=provider, sub=sub)
     display_name = claims_to_display_name(claims, email=email)
 
-    user = await upsert_user_from_claims(
-        db, idp=provider, sub=sub, email=email, display_name=display_name
+    # An email the provider has not verified must not attach this
+    # identity to someone else's account, be stored on a new one (it gets
+    # a placeholder address), or grant admin through SHELF_ADMIN_EMAILS.
+    # The display name may still come from it: nothing matches on that.
+    trusted = email_is_trusted(claims, provider)
+
+    try:
+        user = await upsert_user_from_claims(
+            db,
+            idp=provider,
+            sub=sub,
+            email=email,
+            display_name=display_name,
+            email_trusted=trusted,
+        )
+    except UntrustedEmailConflictError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    user = await apply_admin_bootstrap(
+        db, user, verified_email=email if trusted else None
     )
-    user = await apply_admin_bootstrap(db, user)
 
     # Linking keeps the accounts already in the cookie and the expiry they
     # were issued with; a plain login starts a fresh single-account
@@ -316,8 +334,10 @@ async def dev_login(
 
     # Both are promote-only, so the order between them doesn't matter;
     # either can grant admin and neither takes it away.
+    # Dev login asserts the address outright; it is only reachable on a
+    # local instance where whoever can call it can already do anything.
     user = await apply_dev_login_role(db, user)
-    user = await apply_admin_bootstrap(db, user)
+    user = await apply_admin_bootstrap(db, user, verified_email=user.email)
 
     existing: tuple[uuid.UUID, ...] = ()
     expires_at: datetime | None = None

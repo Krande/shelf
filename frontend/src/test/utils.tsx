@@ -139,3 +139,42 @@ export function nthRequestBody(fn: ReturnType<typeof vi.fn>, n = 0): unknown {
   const init = fn.mock.calls[n]?.[1] as RequestInit | undefined;
   return init?.body ? JSON.parse(init.body as string) : undefined;
 }
+
+export interface ApiCall {
+  method: string;
+  path: string;
+  body: unknown;
+}
+
+/**
+ * Stub `fetch` where the method matters: keys are "METHOD /path", matched
+ * exactly without the query string. A function is called per request, so a
+ * test can change its answer; `refuse()` answers with an error. Returns the
+ * writes (everything but GET) in order.
+ */
+export function mockApi(routes: Record<string, unknown>): ApiCall[] {
+  const writes: ApiCall[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? "GET";
+      const path = url.split("?")[0];
+      const body = init.body ? JSON.parse(init.body as string) : undefined;
+      if (method !== "GET") writes.push({ method, path, body });
+      const key = `${method} ${path}`;
+      if (!(key in routes)) throw new Error(`Unstubbed request: ${key}`);
+      const route = routes[key];
+      const answer = typeof route === "function" ? await route(body) : route;
+      if (answer instanceof Response) return answer;
+      return answer === undefined
+        ? new Response(null, { status: 204 })
+        : Response.json(answer);
+    }),
+  );
+  return writes;
+}
+
+/** An error answer with the server's explanation in `detail`. */
+export function refuse(detail: string, status = 403): Response {
+  return Response.json({ detail }, { status });
+}

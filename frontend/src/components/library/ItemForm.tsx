@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import {
@@ -16,13 +16,58 @@ import TagsInput from "./TagsInput";
 import CollectionPicker from "./CollectionPicker";
 import RichTextEditor from "./RichTextEditor";
 
+/** What the user did to a list, as opposed to what it should now be: the
+ *  form may not have been able to show all of it. */
+export interface Change {
+  added: string[];
+  removed: string[];
+}
+
+export interface ItemFormInitial {
+  item_type: ItemType;
+  data: ItemData;
+  collection_ids?: string[];
+  tag_names?: string[];
+  /** How many of the item's tags are missing from `tag_names` because
+   *  their names aren't known. */
+  unnamed_tags?: number;
+}
+
 export interface ItemFormSubmission {
   item_type: ItemType;
   data: ItemData;
-  collection_ids: string[];
-  /** Tag names entered in the form. The submitter resolves them to
-   *  tag IDs (creating any missing tags) before PUTing item tags. */
-  tag_names: string[];
+  /** Collection ids, against what the form opened with. */
+  collections: Change;
+  /** Tag names, against what the form opened with. The submitter resolves
+   *  them to ids, creating any missing tags. */
+  tags: Change;
+}
+
+interface Props {
+  open: boolean;
+  /** The item being edited; leave out for a new one. */
+  itemId?: string;
+  /** Read when the form opens, or is opened for another item, and not
+   *  again: a later value never replaces what the user has typed. */
+  initial?: ItemFormInitial;
+  title: string;
+  slug: string | null;
+  onSubmit: (payload: ItemFormSubmission) => void;
+  onClose: () => void;
+  loading?: boolean;
+  /** Why the last save failed. */
+  error?: string | null;
+  /** False for a form that floats over a page the user still wants to
+   *  read — the reader, where the PDF holds the answers being typed in.
+   *  No backdrop, and a click outside doesn't close it. */
+  modal?: boolean;
+}
+
+function changeBetween(before: string[], after: string[]): Change {
+  return {
+    added: after.filter((x) => !before.includes(x)),
+    removed: before.filter((x) => !after.includes(x)),
+  };
 }
 
 /**
@@ -32,46 +77,29 @@ export interface ItemFormSubmission {
  * specific ones).
  *
  * `initial` populates the form when editing. The wire shape is the
- * same for create and update — `onSubmit` receives `{item_type, data}`
- * and the caller decides which mutation to run.
+ * same for create and update, and the caller decides which to run.
  */
-export default function ItemForm({
-  open,
-  initial,
+export default function ItemForm({ open, ...props }: Props) {
+  // Mounted per opening and per item, so its state starts from `initial`
+  // exactly then.
+  return open ? <OpenItemForm key={props.itemId ?? ""} {...props} /> : null;
+}
+
+function OpenItemForm({
+  initial: latestInitial,
   title,
   slug,
   onSubmit,
   onClose,
   loading = false,
+  error = null,
   modal = true,
-}: {
-  open: boolean;
-  initial?: {
-    item_type: ItemType;
-    data: ItemData;
-    collection_ids?: string[];
-    tag_names?: string[];
-  };
-  title: string;
-  slug: string | null;
-  onSubmit: (payload: ItemFormSubmission) => void;
-  onClose: () => void;
-  loading?: boolean;
-  /** False for a form that floats over a page the user still wants to
-   *  read — the reader, where the PDF holds the answers being typed in.
-   *  No backdrop, and a click outside doesn't close it. */
-  modal?: boolean;
-}) {
+}: Omit<Props, "open" | "itemId">) {
+  const [initial] = useState(latestInitial);
   const [pos, setPos] = useState(initialPosition);
   // Read at drag start without re-creating the handler on every move.
   const posRef = useRef(pos);
   posRef.current = pos;
-
-  // Back to the default spot on each open, rather than wherever the last
-  // one was dragged — possibly off a since-shrunk window.
-  useEffect(() => {
-    if (open) setPos(initialPosition());
-  }, [open]);
 
   /** Drag the window by its title bar. Clamped so the bar stays on
    *  screen — a window dragged out of reach can't be dragged back. */
@@ -117,18 +145,8 @@ export default function ItemForm({
     initial?.collection_ids ?? [],
   );
 
-  // Reset form state when reopened with new initial values.
-  useEffect(() => {
-    if (open) {
-      setItemType(initial?.item_type ?? "document");
-      setData(initial?.data ?? {});
-      setCreators(initial?.data.creators ?? []);
-      setTags(initial?.tag_names ?? []);
-      setCollectionIds(initial?.collection_ids ?? []);
-    }
-  }, [open, initial]);
-
-  if (!open) return null;
+  // Closing mid-save would leave nowhere to show a failure.
+  const close = loading ? undefined : onClose;
 
   const fields = fieldsForType(itemType);
 
@@ -152,8 +170,8 @@ export default function ItemForm({
     onSubmit({
       item_type: itemType,
       data: payload,
-      collection_ids: collectionIds,
-      tag_names: tags.map((t) => t.trim()).filter((t) => t.length > 0),
+      collections: changeBetween(initial?.collection_ids ?? [], collectionIds),
+      tags: changeBetween(initial?.tag_names ?? [], tags),
     });
   }
 
@@ -190,9 +208,10 @@ export default function ItemForm({
         <h2 className="text-base font-semibold">{title}</h2>
         <button
           type="button"
-          onClick={onClose}
+          onClick={close}
+          disabled={loading}
           aria-label="Close"
-          className="rounded p-1 hover:opacity-70"
+          className="rounded p-1 hover:opacity-70 disabled:opacity-50"
           style={{ color: "var(--color-text-muted)" }}
         >
           <X className="h-4 w-4" />
@@ -312,6 +331,16 @@ export default function ItemForm({
             Tags
           </span>
           <TagsInput tags={tags} onChange={setTags} disabled={loading} />
+          {!!initial?.unnamed_tags && (
+            <p
+              className="mt-1 text-xs italic"
+              style={{ color: "var(--color-text-muted)" }}
+            >
+              {initial.unnamed_tags} tag{initial.unnamed_tags === 1 ? "" : "s"}{" "}
+              can't be shown right now. Saving keeps{" "}
+              {initial.unnamed_tags === 1 ? "it" : "them"}.
+            </p>
+          )}
         </div>
 
         <div>
@@ -329,6 +358,16 @@ export default function ItemForm({
           />
         </div>
       </div>
+
+      {error && (
+        <p
+          role="alert"
+          className="shrink-0 border-t px-4 py-2 text-sm text-red-600"
+          style={{ borderColor: "var(--color-border)" }}
+        >
+          Could not save: {error}
+        </p>
+      )}
 
       <div
         className="flex shrink-0 items-center justify-end gap-2 border-t px-4 py-3"
@@ -363,7 +402,7 @@ export default function ItemForm({
   // the reader left a tall form running off the bottom of the screen.
   return createPortal(
     modal ? (
-      <div className="fixed inset-0 z-50 bg-black/40" onClick={onClose}>
+      <div className="fixed inset-0 z-50 bg-black/40" onClick={close}>
         {form}
       </div>
     ) : (

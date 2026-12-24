@@ -23,8 +23,16 @@ from .deps import get_current_user
 logger = logging.getLogger(__name__)
 
 
-async def apply_admin_bootstrap(db: AsyncSession, user: User) -> User:
+async def apply_admin_bootstrap(
+    db: AsyncSession, user: User, *, verified_email: str | None
+) -> User:
     """Promote `user` to admin if their email is in SHELF_ADMIN_EMAILS.
+
+    `verified_email` is the address this sign-in proved ownership of, or
+    None when it proved none (an OIDC email the provider did not verify).
+    Promotion needs that address to be the user's own and to be listed:
+    the stored email alone is not enough, since an account can have been
+    created from an address nobody verified.
 
     Promote-only: a user whose email is no longer listed keeps the role.
     Removing admin is done through the admin UI (or by editing the row),
@@ -32,6 +40,10 @@ async def apply_admin_bootstrap(db: AsyncSession, user: User) -> User:
     with in-app changes.
     """
     if user.role == ROLE_ADMIN:
+        return user
+    if verified_email is None:
+        return user
+    if verified_email.casefold() != user.email.casefold():
         return user
     listed = {e.strip().casefold() for e in settings.admin_emails if e.strip()}
     if user.email.casefold() not in listed:

@@ -1,4 +1,4 @@
-import { apiFetch } from "./client";
+import { apiFetch, errorText } from "./client";
 
 export interface Tag {
   id: string;
@@ -48,12 +48,18 @@ export function deleteTag(id: string): Promise<void> {
   });
 }
 
+/** The names of `ids`, leaving out any that `tags` doesn't have. */
+export function tagNames(ids: string[], tags: Tag[] | undefined): string[] {
+  const byId = new Map((tags ?? []).map((t) => [t.id, t.name] as const));
+  return ids.flatMap((id) => byId.get(id) ?? []);
+}
+
 /**
  * Resolve tag names to ids in one space, creating any tag that doesn't
  * exist yet (matched case-insensitively). The server's CITEXT unique
  * constraint means a concurrent creator could win the race; on a failed
- * create we re-fetch and pick up the row that got there first instead of
- * erroring. `known` skips the initial listing when the caller already
+ * create we re-fetch and pick up the row that got there first, and throw
+ * only if there is none. `known` skips the initial listing when the caller already
  * has the space's tags. Returns the ids plus the tags it created, so the
  * caller can put those in its cache.
  */
@@ -81,12 +87,15 @@ export async function resolveTagNames(
       byName.set(t.name.toLowerCase(), t);
       created.push(t);
       ids.push(t.id);
-    } catch {
-      // Lost the race; refresh and try once more from cache.
-      const refreshed = await listTags(slug);
+    } catch (e) {
+      // Lost the race, perhaps: see whether the tag is there now.
+      const refreshed = await listTags(slug).catch(() => []);
       for (const t of refreshed) byName.set(t.name.toLowerCase(), t);
       const hit2 = byName.get(name.toLowerCase());
-      if (hit2 && !ids.includes(hit2.id)) ids.push(hit2.id);
+      if (!hit2) {
+        throw new Error(`Could not create the tag "${name}": ${errorText(e)}`);
+      }
+      if (!ids.includes(hit2.id)) ids.push(hit2.id);
     }
   }
   return { ids, created };
