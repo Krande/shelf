@@ -58,6 +58,7 @@ import {
   PREF_SUBCOLLECTION_AUTO_EXPAND_BELOW,
   usePref,
 } from "@/auth/prefs";
+import { editTarget, saveItem, type EditTarget } from "@/lib/saveItem";
 import { buildSubcollectionGroups } from "@/lib/subcollections";
 import {
   ALL_SEARCH_SCOPES,
@@ -72,13 +73,13 @@ import {
   restoreItem,
   scopeLabel,
   scopeRankOrder,
-  updateItem,
   type Item,
   type ItemSort,
   type ItemStatus,
   type SearchScope,
   type SortDirection,
 } from "@/api/items";
+import { errorText } from "@/api/client";
 import {
   listCollections,
   setItemCollections,
@@ -88,8 +89,7 @@ import {
 import { fetchPins } from "@/api/standards";
 import {
   listTags,
-  resolveTagNames,
-  setItemTags,
+  tagNames,
   type Tag,
 } from "@/api/tags";
 import {
@@ -102,7 +102,7 @@ import {
   uploadAttachment,
   UploadUnconfirmedError,
 } from "@/api/attachments";
-import { itemTypeLabel, type ItemType } from "@/api/itemFields";
+import { itemTypeLabel } from "@/api/itemFields";
 import { useDebounce } from "@/hooks/useDebounce";
 import { useResizableWidth } from "@/hooks/useResizableWidth";
 import {
@@ -307,6 +307,30 @@ function fieldText(item: Item, field: string): string {
   if (typeof v === "string") return v;
   if (typeof v === "number" || typeof v === "boolean") return String(v);
   return "";
+}
+
+interface BulkResult {
+  total: number;
+  /** Ids whose request failed. */
+  failed: string[];
+  /** Why, each reason once. */
+  reasons: string[];
+}
+
+/** One request per item, each succeeding or failing on its own. */
+async function runForEach(
+  ids: string[],
+  run: (id: string) => Promise<unknown>,
+): Promise<BulkResult> {
+  const results = await Promise.allSettled(ids.map((id) => run(id)));
+  const failed: string[] = [];
+  const reasons = new Set<string>();
+  results.forEach((r, i) => {
+    if (r.status === "fulfilled") return;
+    failed.push(ids[i]);
+    reasons.add(errorText(r.reason));
+  });
+  return { total: ids.length, failed, reasons: [...reasons] };
 }
 
 const RAIL_PREF_KEY = "shelf:rail-open";
@@ -990,6 +1014,23 @@ export default function LibraryPage() {
     [selected, spacesWithInherited.data],
   );
   const canEditSelected = canEdit(selectedItemSpace);
+  // Its tags and collections are that space's too. The same queries as
+  // the browsed space's, so nothing extra is fetched when it is that one.
+  const homeSlug = selectedItemSpace?.slug ?? slug;
+  const homeCollections = useQuery({
+    queryKey: ["collections", homeSlug],
+    queryFn: () => listCollections(homeSlug!),
+    enabled: !!homeSlug,
+  });
+  const homeTags = useQuery({
+    queryKey: ["tags", homeSlug],
+    queryFn: () => listTags(homeSlug!),
+    enabled: !!homeSlug,
+  });
+  const selectedTagNames = useMemo(
+    () => tagNames(selected?.tag_ids ?? [], homeTags.data),
+    [selected?.tag_ids, homeTags.data],
+  );
 
   // Track which items have their full-text hit list expanded. Cleared
   // whenever the search query changes so old expansions don't leak
@@ -1125,59 +1166,61 @@ export default function LibraryPage() {
     });
   }, [items.data, selectedId, deepLinkedItem.data, deepLinkedItem.isFetching]);
 
-  const [formMode, setFormMode] = useState<"closed" | "create" | "edit">(
-    "closed",
-  );
+  const [formOpen, setFormOpen] = useState(false);
 
-  // Item form submission also persists collection membership via a
-  // follow-up PUT — keeps the create/update endpoints lean and
-  // separates concerns; the membership endpoint is the source of
-  // truth.
-  // Resolve a list of tag names to ids, creating any tag the user
-  // typed that doesn't already exist — see resolveTagNames.
-  const resolveTagNamesToIds = useCallback(
-    async (names: string[]): Promise<string[]> => {
-      if (!slug || names.length === 0) return [];
-      const { ids, created } = await resolveTagNames(
-        slug,
-        names,
-        tagsQuery.data,
-      );
-      if (created.length > 0) {
+  // What the form was opened on; null for a new item.
+  const [editing, setEditing] = useState<EditTarget | null>(null);
+  // The item a failed "New item" did create before a later step failed.
+  // Saving again continues with it instead of creating a second one.
+  const createdItem = useRef<Item | null>(null);
+
+  const save = useMutation({
+    mutationFn: ({
+      target,
+      form,
+    }: {
+      target: EditTarget | null;
+      form: ItemFormSubmission;
+    }) =>
+      saveItem({
+        slug: target?.slug ?? slug!,
+        item: target?.item ?? createdItem.current,
+        form,
+        onWritten: (item) => {
+          if (!target) createdItem.current = item;
+        },
+      }),
+    onSuccess: ({ item, createdTags }, { target }) => {
+      if (createdTags.length > 0) {
         // Push the new tag rows into the cache so the next render
         // resolves their names without an extra round-trip.
-        qc.setQueryData<Tag[]>(["tags", slug], (prev) => [
+        qc.setQueryData<Tag[]>(["tags", target?.slug ?? slug], (prev) => [
           ...(prev ?? []),
-          ...created,
+          ...createdTags,
         ]);
       }
-      return ids;
+      setFormOpen(false);
+      if (!target) setSelectedId(item.id);
     },
-    [slug, tagsQuery.data, qc],
-  );
-
-  const createWithCollections = useMutation({
-    mutationFn: async (payload: ItemFormSubmission) => {
-      const item = await createItem(slug!, {
-        item_type: payload.item_type,
-        data: payload.data,
-      });
-      if (payload.collection_ids.length > 0) {
-        await setItemCollections(item.id, payload.collection_ids);
-      }
-      const tagIds = await resolveTagNamesToIds(payload.tag_names);
-      if (tagIds.length > 0) {
-        await setItemTags(item.id, tagIds);
-      }
-      return item;
-    },
-    onSuccess: (item) => {
-      qc.invalidateQueries({ queryKey: ["items", slug] });
-      qc.invalidateQueries({ queryKey: ["tags", slug] });
-      setFormMode("closed");
-      setSelectedId(item.id);
+    // After a failure too: part of it may have been written.
+    onSettled: (_data, _error, { target }) => {
+      qc.invalidateQueries({ queryKey: ["items"] });
+      qc.invalidateQueries({ queryKey: ["tags", target?.slug ?? slug] });
+      if (target) qc.invalidateQueries({ queryKey: ["item", target.item.id] });
     },
   });
+
+  function openForm(target: EditTarget | null) {
+    createdItem.current = null;
+    save.reset();
+    setEditing(target);
+    setFormOpen(true);
+  }
+  function onEditSelected() {
+    if (selected && homeSlug) {
+      openForm(editTarget(selected, homeSlug, homeTags.data));
+    }
+  }
 
   // Switching space drops the filters that are scoped to the space being
   // left. A collection id means nothing in another space, and leaving it
@@ -1256,7 +1299,7 @@ export default function LibraryPage() {
     function onKey(e: KeyboardEvent) {
       if (e.altKey || e.ctrlKey || e.metaKey) return;
       // An open item form owns the keyboard — Enter there submits.
-      if (formMode !== "closed") return;
+      if (formOpen) return;
       const el = e.target as HTMLElement | null;
       if (
         el instanceof HTMLInputElement ||
@@ -1302,7 +1345,7 @@ export default function LibraryPage() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [navigableItems, selectedId, setSelectedId, openInReader, formMode]);
+  }, [navigableItems, selectedId, setSelectedId, openInReader, formOpen]);
 
   // Keep the selected row on screen. "nearest" so a row already in view
   // isn't yanked to centre on every keypress.
@@ -1419,72 +1462,48 @@ export default function LibraryPage() {
     onError: (e: Error) => window.alert(`Download failed: ${e.message}`),
   });
 
-  const updateWithCollections = useMutation({
-    mutationFn: async (payload: ItemFormSubmission) => {
-      const id = selected!.id;
-      const item = await updateItem(id, {
-        item_type: payload.item_type,
-        data: payload.data,
-      });
-      await setItemCollections(id, payload.collection_ids);
-      const tagIds = await resolveTagNamesToIds(payload.tag_names);
-      await setItemTags(id, tagIds);
-      return item;
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["items", slug] });
-      qc.invalidateQueries({ queryKey: ["tags", slug] });
-      setFormMode("closed");
-    },
-  });
-
   const trashOne = useMutation({
     mutationFn: (id: string) => deleteItem(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["items", slug] }),
+    onError: (e) => window.alert(`Could not move to trash: ${errorText(e)}`),
   });
 
   const restoreOne = useMutation({
     mutationFn: (id: string) => restoreItem(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["items", slug] }),
+    onError: (e) => window.alert(`Could not restore: ${errorText(e)}`),
   });
 
   const permanentOne = useMutation({
     mutationFn: (id: string) => permanentDeleteItem(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["items", slug] }),
+    onError: (e) => window.alert(`Could not delete permanently: ${errorText(e)}`),
   });
 
+  /** Refresh, leave what failed selected so it can be tried again, and
+   *  say how much that was. */
+  function onBulkDone(what: string, { total, failed, reasons }: BulkResult) {
+    qc.invalidateQueries({ queryKey: ["items", slug] });
+    setCheckedIds(new Set(failed));
+    if (failed.length > 0) {
+      window.alert(
+        `Could not ${what.replace("#", `${failed.length} of ${total} items`)}:` +
+          `\n\n${reasons.join("\n")}`,
+      );
+    }
+  }
   const bulkTrash = useMutation({
-    mutationFn: async (ids: string[]) => {
-      await Promise.all(ids.map((id) => deleteItem(id)));
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["items", slug] });
-      setCheckedIds(new Set());
-    },
+    mutationFn: (ids: string[]) => runForEach(ids, deleteItem),
+    onSuccess: (r) => onBulkDone("move # to trash", r),
   });
   const bulkRestore = useMutation({
-    mutationFn: async (ids: string[]) => {
-      await Promise.all(ids.map((id) => restoreItem(id)));
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["items", slug] });
-      setCheckedIds(new Set());
-    },
+    mutationFn: (ids: string[]) => runForEach(ids, restoreItem),
+    onSuccess: (r) => onBulkDone("restore #", r),
   });
   const bulkPermanent = useMutation({
-    mutationFn: async (ids: string[]) => {
-      await Promise.all(ids.map((id) => permanentDeleteItem(id)));
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["items", slug] });
-      setCheckedIds(new Set());
-    },
+    mutationFn: (ids: string[]) => runForEach(ids, permanentDeleteItem),
+    onSuccess: (r) => onBulkDone("permanently delete #", r),
   });
-
-  function onFormSubmit(payload: ItemFormSubmission) {
-    if (formMode === "edit" && selected) updateWithCollections.mutate(payload);
-    else if (formMode === "create") createWithCollections.mutate(payload);
-  }
 
   function onDeleteSelected() {
     if (!selected) return;
@@ -1619,6 +1638,22 @@ export default function LibraryPage() {
     return chain;
   }, [view, collectionParam, collections.data]);
 
+  // Last child of the shell in both layouts below, so turning a tablet
+  // with the form open doesn't mount it anew.
+  const itemForm = (
+    <ItemForm
+      open={formOpen}
+      itemId={editing?.item.id}
+      title={editing ? "Edit Item" : "New Item"}
+      slug={editing?.slug ?? slug}
+      initial={editing?.initial}
+      loading={save.isPending}
+      error={save.error && errorText(save.error)}
+      onSubmit={(form) => save.mutate({ target: editing, form })}
+      onClose={() => setFormOpen(false)}
+    />
+  );
+
   // On mobile, when a row is tapped the detail takes over the whole
   // viewport. The desktop aside (hidden md:block) is the desktop
   // path; this branch is the mobile path.
@@ -1642,13 +1677,13 @@ export default function LibraryPage() {
           <div className="min-h-0 flex-1 overflow-y-auto">
             <ItemDetail
               item={selected}
-              collections={collections.data ?? []}
-              tagNames={selected ? tagNamesById(selected.tag_ids) : []}
+              collections={homeCollections.data ?? []}
+              tagNames={selectedTagNames}
               spaceSlug={slug}
               spaceIsOwned={activeSpace?.is_owner ?? false}
               canWrite={canEditSelected}
               homeSpaceName={selectedItemSpace?.name ?? null}
-              onEdit={() => setFormMode("edit")}
+              onEdit={onEditSelected}
               onDelete={onDeleteSelected}
               onRestore={view === "trash" ? onRestoreSelected : undefined}
               onPermanentDelete={
@@ -1663,26 +1698,7 @@ export default function LibraryPage() {
           </div>
         </div>
 
-        <ItemForm
-          open={formMode !== "closed"}
-          title={formMode === "edit" ? "Edit Item" : "New Item"}
-          slug={slug}
-          initial={
-            formMode === "edit" && selected
-              ? {
-                  item_type: selected.item_type as ItemType,
-                  data: selected.data,
-                  collection_ids: selected.collection_ids,
-                  tag_names: tagNamesById(selected.tag_ids),
-                }
-              : undefined
-          }
-          loading={
-            createWithCollections.isPending || updateWithCollections.isPending
-          }
-          onSubmit={onFormSubmit}
-          onClose={() => setFormMode("closed")}
-        />
+        {itemForm}
       </AppShell>
     );
   }
@@ -1958,7 +1974,7 @@ export default function LibraryPage() {
                   />
                   <button
                     disabled={!slug || !writable}
-                    onClick={() => setFormMode("create")}
+                    onClick={() => openForm(null)}
                     title={
                       writable
                         ? undefined
@@ -2451,13 +2467,13 @@ export default function LibraryPage() {
             >
               <ItemDetail
                 item={selected}
-                collections={collections.data ?? []}
-                tagNames={selected ? tagNamesById(selected.tag_ids) : []}
+                collections={homeCollections.data ?? []}
+                tagNames={selectedTagNames}
                 spaceSlug={slug}
                 spaceIsOwned={activeSpace?.is_owner ?? false}
                 canWrite={canEditSelected}
                 homeSpaceName={selectedItemSpace?.name ?? null}
-                onEdit={() => setFormMode("edit")}
+                onEdit={onEditSelected}
                 onDelete={onDeleteSelected}
                 onRestore={view === "trash" ? onRestoreSelected : undefined}
                 onPermanentDelete={
@@ -2474,26 +2490,7 @@ export default function LibraryPage() {
         </div>
       </div>
 
-      <ItemForm
-        open={formMode !== "closed"}
-        title={formMode === "edit" ? "Edit Item" : "New Item"}
-        slug={slug}
-        initial={
-          formMode === "edit" && selected
-            ? {
-                item_type: selected.item_type as ItemType,
-                data: selected.data,
-                collection_ids: selected.collection_ids,
-                tag_names: tagNamesById(selected.tag_ids),
-              }
-            : undefined
-        }
-        loading={
-          createWithCollections.isPending || updateWithCollections.isPending
-        }
-        onSubmit={onFormSubmit}
-        onClose={() => setFormMode("closed")}
-      />
+      {itemForm}
     </AppShell>
   );
 }

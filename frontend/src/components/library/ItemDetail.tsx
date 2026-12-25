@@ -7,6 +7,7 @@ import {
 } from "@/api/itemFields";
 import type { Item } from "@/api/items";
 import type { Collection } from "@/api/collections";
+import { sanitizeNoteHtml } from "@/lib/noteHtml";
 import AttachmentsList from "./AttachmentsList";
 import CollectionAddPopover from "./CollectionAddPopover";
 import CopyToSpaceMenu from "./CopyToSpaceMenu";
@@ -251,13 +252,9 @@ export default function ItemDetail({
                   }
                 >
                   {isNoteHtml ? (
-                    // The note HTML is authored only by the item's
-                    // owner (no shared editing surface yet), so we
-                    // trust it. When we add shared spaces, route this
-                    // through DOMPurify before render.
                     <div
                       // eslint-disable-next-line react/no-danger
-                      dangerouslySetInnerHTML={{ __html: display }}
+                      dangerouslySetInnerHTML={{ __html: sanitizeNoteHtml(display) }}
                     />
                   ) : (
                     display

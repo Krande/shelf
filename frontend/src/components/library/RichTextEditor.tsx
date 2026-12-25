@@ -54,7 +54,9 @@ export default function RichTextEditor({
   }, [value]);
 
   useEffect(() => {
-    if (editor) editor.setEditable(!disabled);
+    // Without emitting an update: nothing was typed, and a parent takes
+    // one for an edit.
+    if (editor) editor.setEditable(!disabled, false);
   }, [disabled, editor]);
 
   if (!editor) {

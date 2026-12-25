@@ -1,6 +1,11 @@
-import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { Lock, Pencil, Plus, Trash2, Users } from "lucide-react";
+import { errorText } from "@/api/client";
 import {
   type Note,
   createNote,
@@ -9,6 +14,8 @@ import {
   setNoteVisibility,
   updateNote,
 } from "@/api/notes";
+import { setNoteDraft, useNoteDraft, type NoteDraft } from "@/lib/noteDrafts";
+import { sanitizeNoteHtml } from "@/lib/noteHtml";
 import RichTextEditor from "./RichTextEditor";
 
 /**
@@ -24,34 +31,45 @@ import RichTextEditor from "./RichTextEditor";
  * just whoever can see the reader's own space.
  */
 export default function NotesSection({ itemId }: { itemId: string }) {
+  // Keyed, so what a request on one item reports never shows on the next.
+  return <ItemNotes key={itemId} itemId={itemId} />;
+}
+
+function ItemNotes({ itemId }: { itemId: string }) {
   const qc = useQueryClient();
   const notesQuery = useQuery({
     queryKey: ["notes", itemId],
     queryFn: () => listNotes(itemId),
   });
+  const notes = notesQuery.data ?? [];
 
-  // editingId: null = no edit; "" = create new; "<id>" = editing existing.
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
+  const draft = useNoteDraft(itemId);
+  // null = no edit; "" = create new; "<id>" = editing existing. A draft
+  // whose note has since been deleted has no row to show in, so it is
+  // offered as a new note instead.
+  const orphaned =
+    !!draft?.noteId &&
+    notesQuery.isSuccess &&
+    !notesQuery.isFetching &&
+    !notes.some((n) => n.id === draft.noteId);
+  const editingId = draft ? (orphaned ? "" : draft.noteId) : null;
 
-  const create = useMutation({
-    mutationFn: (html: string) => createNote(itemId, html),
+  const saveKey = ["save-note", itemId];
+  const saveDraft = useMutation({
+    mutationKey: saveKey,
+    mutationFn: ({ noteId, html }: NoteDraft) =>
+      noteId === "" ? createNote(itemId, html) : updateNote(noteId, html),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["notes", itemId] });
-      setEditingId(null);
-      setDraft("");
+      setNoteDraft(itemId, null);
     },
+    // Kept with the draft: the panel may be on another item by now.
+    onError: (e, failed) =>
+      setNoteDraft(itemId, { ...failed, error: errorText(e) }),
   });
-
-  const update = useMutation({
-    mutationFn: ({ id, html }: { id: string; html: string }) =>
-      updateNote(id, html),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["notes", itemId] });
-      setEditingId(null);
-      setDraft("");
-    },
-  });
+  // Counted across panels, so leaving the item and coming back while a
+  // save is running doesn't offer to save the same draft again.
+  const saving = useIsMutating({ mutationKey: saveKey }) > 0;
 
   const remove = useMutation({
     mutationFn: (id: string) => deleteNote(id),
@@ -64,29 +82,31 @@ export default function NotesSection({ itemId }: { itemId: string }) {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["notes", itemId] }),
   });
 
-  const notes = notesQuery.data ?? [];
-
+  function setDraft(html: string) {
+    if (editingId !== null) setNoteDraft(itemId, { noteId: editingId, html });
+  }
   function startCreate() {
-    setEditingId("");
-    setDraft("");
+    setNoteDraft(itemId, { noteId: "", html: "" });
   }
   function startEdit(n: Note) {
-    setEditingId(n.id);
-    setDraft(n.content_html);
+    setNoteDraft(itemId, { noteId: n.id, html: n.content_html });
   }
   function cancel() {
-    setEditingId(null);
-    setDraft("");
+    setNoteDraft(itemId, null);
   }
   function save() {
-    if (editingId === "") {
-      create.mutate(draft);
-    } else if (editingId) {
-      update.mutate({ id: editingId, html: draft });
-    }
+    if (!draft || editingId === null) return;
+    const next = { noteId: editingId, html: draft.html };
+    setNoteDraft(itemId, next);
+    saveDraft.mutate(next);
   }
 
-  const saving = create.isPending || update.isPending;
+  const text = draft?.html ?? "";
+  const saveError = draft?.error && (
+    <p className="text-xs text-red-600" role="alert">
+      Could not save the note: {draft.error}
+    </p>
+  );
 
   return (
     <div className="space-y-2">
@@ -112,7 +132,8 @@ export default function NotesSection({ itemId }: { itemId: string }) {
 
       {editingId === "" && (
         <div className="space-y-2">
-          <RichTextEditor value={draft} onChange={setDraft} disabled={saving} />
+          <RichTextEditor value={text} onChange={setDraft} disabled={saving} />
+          {saveError}
           <div className="flex justify-end gap-2">
             <button
               type="button"
@@ -129,7 +150,7 @@ export default function NotesSection({ itemId }: { itemId: string }) {
             <button
               type="button"
               onClick={save}
-              disabled={saving || draft.trim() === "" || draft === "<p></p>"}
+              disabled={saving || text.trim() === "" || text === "<p></p>"}
               className="rounded px-3 py-1 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
               style={{ backgroundColor: "var(--color-accent)" }}
             >
@@ -154,10 +175,11 @@ export default function NotesSection({ itemId }: { itemId: string }) {
               {editing ? (
                 <div className="space-y-2 p-2">
                   <RichTextEditor
-                    value={draft}
+                    value={text}
                     onChange={setDraft}
                     disabled={saving}
                   />
+                  {saveError}
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
@@ -187,13 +209,10 @@ export default function NotesSection({ itemId }: { itemId: string }) {
                   <div className="flex items-start gap-2">
                     <div
                       className="tiptap-rendered min-w-0 flex-1 text-sm"
-                      // Authored by someone who can read this item, which
-                      // since inheritance can be a wider set than before.
-                      // Worth routing through DOMPurify when there's a
-                      // reason to; the editor still only emits its own
-                      // TipTap subset.
                       // eslint-disable-next-line react/no-danger
-                      dangerouslySetInnerHTML={{ __html: n.content_html }}
+                      dangerouslySetInnerHTML={{
+                        __html: sanitizeNoteHtml(n.content_html),
+                      }}
                     />
                     {n.is_mine && (
                       <div className="flex shrink-0 items-center gap-0.5">
@@ -276,7 +295,12 @@ export default function NotesSection({ itemId }: { itemId: string }) {
 
       {share.error && (
         <p className="px-1 text-xs text-red-600" role="alert">
-          Could not change who sees that note: {share.error.message}
+          Could not change who sees that note: {errorText(share.error)}
+        </p>
+      )}
+      {remove.error && (
+        <p className="px-1 text-xs text-red-600" role="alert">
+          Could not delete the note: {errorText(remove.error)}
         </p>
       )}
 

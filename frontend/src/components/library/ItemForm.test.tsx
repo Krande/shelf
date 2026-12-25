@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, screen } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render as render_, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import ItemForm from "./ItemForm";
-import { mockFetch, renderWithProviders } from "@/test/utils";
+import { makeQueryClient, mockFetch, renderWithProviders } from "@/test/utils";
 
 function render(props: Partial<Parameters<typeof ItemForm>[0]> = {}) {
   const onClose = vi.fn();
@@ -69,6 +70,71 @@ describe("the edit window", () => {
     expect(layer.className).toMatch(/pointer-events-none/);
     expect(dialog.className).toMatch(/pointer-events-auto/);
     await userEvent.click(layer);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
+describe("the values in the form", () => {
+  const initial = (title: string) => ({
+    item_type: "document" as const,
+    data: { title },
+  });
+  function form(props: Partial<Parameters<typeof ItemForm>[0]> = {}) {
+    return (
+      <ItemForm
+        open
+        title="Edit Item"
+        slug="my-space"
+        itemId="item-1"
+        initial={initial("Old title")}
+        onSubmit={() => {}}
+        onClose={() => {}}
+        {...props}
+      />
+    );
+  }
+  function renderForm() {
+    const qc = makeQueryClient();
+    const wrap = (ui: React.ReactElement) => (
+      <QueryClientProvider client={qc}>{ui}</QueryClientProvider>
+    );
+    const { rerender } = render_(wrap(form()));
+    return (props: Partial<Parameters<typeof ItemForm>[0]>) =>
+      rerender(wrap(form(props)));
+  }
+  async function retitle(from: string, to: string) {
+    const field = screen.getByDisplayValue(from);
+    await userEvent.clear(field);
+    await userEvent.type(field, to);
+  }
+
+  it("survive the parent drawing again, saving and failing", async () => {
+    const update = renderForm();
+    await retitle("Old title", "New title");
+    update({});
+    expect(screen.getByDisplayValue("New title")).toBeInTheDocument();
+    update({ loading: true });
+    update({ loading: false, error: "Refused" });
+    expect(screen.getByDisplayValue("New title")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Refused");
+  });
+
+  it("are taken again when the form is reopened or opened for another item", async () => {
+    const update = renderForm();
+    await retitle("Old title", "New title");
+    update({ open: false });
+    update({ initial: initial("Saved title") });
+    expect(screen.getByDisplayValue("Saved title")).toBeInTheDocument();
+    update({ itemId: "item-2", initial: initial("Another item") });
+    expect(screen.getByDisplayValue("Another item")).toBeInTheDocument();
+  });
+
+  it("can't be thrown away while they are being saved", async () => {
+    const onClose = vi.fn();
+    const update = renderForm();
+    update({ loading: true, onClose });
+    await userEvent.click(screen.getByRole("dialog").parentElement!);
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(onClose).not.toHaveBeenCalled();
   });
 });
