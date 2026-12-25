@@ -14,15 +14,16 @@ import { useNavigate } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { getAttachment } from "@/api/attachments";
-import { listCollections, setItemCollections } from "@/api/collections";
-import type { ItemType } from "@/api/itemFields";
-import { deleteItem, getItem, updateItem } from "@/api/items";
+import { errorText } from "@/api/client";
+import { listCollections } from "@/api/collections";
+import { deleteItem, getItem } from "@/api/items";
 import { canEdit, fetchMySpaces } from "@/api/spaces";
-import { listTags, resolveTagNames, setItemTags, type Tag } from "@/api/tags";
+import { listTags, tagNames } from "@/api/tags";
 import ItemDetail from "@/components/library/ItemDetail";
 import ItemForm, {
   type ItemFormSubmission,
 } from "@/components/library/ItemForm";
+import { editTarget, saveItem, type EditTarget } from "@/lib/saveItem";
 
 export function DocumentInfoPanel({
   attachmentId,
@@ -33,7 +34,9 @@ export function DocumentInfoPanel({
 }) {
   const nav = useNavigate();
   const qc = useQueryClient();
-  const [editing, setEditing] = useState(false);
+  // Held as it was opened: the panel can move to another document, or lose
+  // this one while it loads, with the form still up.
+  const [editing, setEditing] = useState<EditTarget | null>(null);
 
   const attachment = useQuery({
     queryKey: ["attachment", attachmentId],
@@ -67,29 +70,34 @@ export function DocumentInfoPanel({
     queryFn: () => listTags(slug!),
     enabled: !!slug,
   });
-  const tagNames = useMemo(() => {
-    const byId = new Map<string, Tag>();
-    for (const t of tags.data ?? []) byId.set(t.id, t);
-    return (item.data?.tag_ids ?? [])
-      .map((id) => byId.get(id)?.name)
-      .filter((n): n is string => typeof n === "string");
-  }, [tags.data, item.data?.tag_ids]);
+  const names = useMemo(
+    () => tagNames(item.data?.tag_ids ?? [], tags.data),
+    [tags.data, item.data?.tag_ids],
+  );
 
   const save = useMutation({
-    mutationFn: async (payload: ItemFormSubmission) => {
-      const id = item.data!.id;
-      await updateItem(id, { item_type: payload.item_type, data: payload.data });
-      await setItemCollections(id, payload.collection_ids);
-      const { ids } = await resolveTagNames(slug!, payload.tag_names, tags.data);
-      await setItemTags(id, ids);
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["item", itemId] });
-      qc.invalidateQueries({ queryKey: ["items", slug] });
-      qc.invalidateQueries({ queryKey: ["tags", slug] });
-      setEditing(false);
+    mutationFn: ({
+      target,
+      form,
+    }: {
+      target: EditTarget;
+      form: ItemFormSubmission;
+    }) => saveItem({ slug: target.slug, item: target.item, form }),
+    onSuccess: () => setEditing(null),
+    // After a failure too: part of it may have been written.
+    onSettled: (_data, _error, { target }) => {
+      qc.invalidateQueries({ queryKey: ["item", target.item.id] });
+      qc.invalidateQueries({ queryKey: ["items"] });
+      qc.invalidateQueries({ queryKey: ["tags", target.slug] });
     },
   });
+
+  function openForm() {
+    // One save at a time; its outcome belongs to the form now open.
+    if (!item.data || !slug || save.isPending) return;
+    save.reset();
+    setEditing(editTarget(item.data, slug, tags.data));
+  }
 
   const trash = useMutation({
     mutationFn: (id: string) => deleteItem(id),
@@ -99,6 +107,7 @@ export function DocumentInfoPanel({
       // something the library no longer lists.
       nav(slug ? `/library?space=${encodeURIComponent(slug)}` : "/library");
     },
+    onError: (e) => window.alert(`Could not move to trash: ${errorText(e)}`),
   });
 
   // Links out of the panel land in the library of the space the item
@@ -138,11 +147,11 @@ export function DocumentInfoPanel({
           <ItemDetail
             item={item.data}
             collections={collections.data ?? []}
-            tagNames={tagNames}
+            tagNames={names}
             spaceSlug={slug}
             spaceIsOwned={space?.is_owner ?? false}
             canWrite={canEdit(space)}
-            onEdit={() => setEditing(true)}
+            onEdit={openForm}
             onDelete={() => {
               const title = item.data.data.title || "(untitled)";
               if (window.confirm(`Move "${title}" to trash?`)) {
@@ -157,25 +166,20 @@ export function DocumentInfoPanel({
         </div>
       )}
 
-      {item.data && (
-        <ItemForm
-          open={editing}
-          title="Edit Item"
-          // Modeless: the PDF behind it is usually where the values
-          // being typed in come from.
-          modal={false}
-          slug={slug}
-          initial={{
-            item_type: item.data.item_type as ItemType,
-            data: item.data.data,
-            collection_ids: item.data.collection_ids,
-            tag_names: tagNames,
-          }}
-          loading={save.isPending}
-          onSubmit={(payload) => save.mutate(payload)}
-          onClose={() => setEditing(false)}
-        />
-      )}
+      <ItemForm
+        open={editing !== null}
+        itemId={editing?.item.id}
+        title="Edit Item"
+        // Modeless: the PDF behind it is usually where the values
+        // being typed in come from.
+        modal={false}
+        slug={editing?.slug ?? null}
+        initial={editing?.initial}
+        loading={save.isPending}
+        error={save.error && errorText(save.error)}
+        onSubmit={(form) => editing && save.mutate({ target: editing, form })}
+        onClose={() => setEditing(null)}
+      />
     </aside>
   );
 }

@@ -28,6 +28,17 @@ export class ApiError extends Error {
   }
 }
 
+/** What to tell the user about a failed request: the server's own
+ *  explanation when it sent one, otherwise the error's message. */
+export function errorText(err: unknown): string {
+  if (err instanceof ApiError) {
+    const detail = (err.body as { detail?: unknown } | null)?.detail;
+    if (typeof detail === "string") return detail;
+    return err.message || `HTTP ${err.status}`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
 export async function apiFetch<T>(
   path: string,
   init: RequestInit = {},

@@ -21,6 +21,7 @@ import {
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { pdfjs } from "@/api/pdfWorkerSetup";
+import { errorText } from "@/api/client";
 import { useAuth } from "@/auth/session";
 import { getDownloadUrl, getPageDims } from "@/api/attachments";
 import {
@@ -871,6 +872,10 @@ export default function ReaderPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["annotations", params.attachmentId] });
     },
+    onError: (e, { kind }) =>
+      window.alert(
+        `Could not save the ${kind ?? "highlight"}: ${errorText(e)}`,
+      ),
   });
 
   const mutateHighlight = createHighlight.mutate;
@@ -917,6 +922,8 @@ export default function ReaderPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["annotations", params.attachmentId] });
     },
+    onError: (e) =>
+      window.alert(`Could not delete the highlight: ${errorText(e)}`),
   });
 
   const recolorAnnotation = useMutation({
@@ -925,6 +932,8 @@ export default function ReaderPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["annotations", params.attachmentId] });
     },
+    onError: (e) =>
+      window.alert(`Could not change the highlight: ${errorText(e)}`),
   });
 
   // Links are clickable only while Ctrl/Cmd is held. Written to the DOM
