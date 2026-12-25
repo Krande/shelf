@@ -10,16 +10,7 @@ import {
   type IssueReportingConfig,
   type IssueReportingStatus,
 } from "@/api/admin";
-import { ApiError } from "@/api/client";
-
-function errorText(err: unknown): string {
-  if (err instanceof ApiError) {
-    const detail = (err.body as { detail?: unknown } | null)?.detail;
-    if (typeof detail === "string") return detail;
-    return err.message || `HTTP ${err.status}`;
-  }
-  return err instanceof Error ? err.message : String(err);
-}
+import { errorText, type ApiError } from "@/api/client";
 
 const muted = { color: "var(--color-text-muted)" };
 const field = {
