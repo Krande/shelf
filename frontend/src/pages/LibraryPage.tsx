@@ -81,8 +81,8 @@ import {
 } from "@/api/items";
 import { errorText } from "@/api/client";
 import {
+  addItemToCollection,
   listCollections,
-  setItemCollections,
   updateCollection,
   type Collection,
 } from "@/api/collections";
@@ -330,6 +330,14 @@ async function runForEach(
     reasons.add(errorText(r.reason));
   });
   return { total: ids.length, failed, reasons: [...reasons] };
+}
+
+/** Say how much failed and why. `#` in `what` is where the count goes. */
+function alertFailures(what: string, { total, failed, reasons }: BulkResult) {
+  window.alert(
+    `Could not ${what.replace("#", `${failed.length} of ${total} items`)}:` +
+      `\n\n${reasons.join("\n")}`,
+  );
 }
 
 const RAIL_PREF_KEY = "shelf:rail-open";
@@ -1239,30 +1247,30 @@ export default function LibraryPage() {
     [searchParams, setSearchParams],
   );
 
-  // Documents dragged from the table onto a folder in the rail.
-  // Additive, like the bulk "Add to collection" action: dropping into a
-  // folder files it there, it does not move it out of the others.
+  // Documents dragged from the table onto a folder in the rail, or
+  // picked for one with the bulk "Add to collection" action. Additive:
+  // it files them there, it does not move them out of the others. Every
+  // one is sent, also those this page lists there already: its list may
+  // be out of date, and adding twice does nothing.
   const fileIntoCollection = useMutation({
-    mutationFn: async ({
+    mutationFn: ({
       collectionId,
       itemIds,
     }: {
       collectionId: string;
       itemIds: string[];
-    }) => {
-      for (const id of itemIds) {
-        const it = loadedItems.find((i) => i.id === id);
-        // Already there, or dragged from a listing this page no longer
-        // holds — either way there is nothing to write.
-        if (!it || it.collection_ids.includes(collectionId)) continue;
-        await setItemCollections(id, [...it.collection_ids, collectionId]);
-      }
-    },
-    onSuccess: () => {
+    }) => runForEach(itemIds, (id) => addItemToCollection(id, collectionId)),
+    onSuccess: (result) => {
       qc.invalidateQueries({ queryKey: ["items", slug] });
       qc.invalidateQueries({ queryKey: ["collections", slug] });
+      const { failed } = result;
+      if (failed.length === 0) return;
+      // A dragged row needn't be part of the selection; then that stays.
+      setCheckedIds((prev) =>
+        failed.every((id) => prev.has(id)) ? new Set(failed) : prev,
+      );
+      alertFailures("add # to the collection", result);
     },
-    onError: (e: Error) => window.alert(`Could not file: ${e.message}`),
   });
 
   /** Ids this drag carries: the whole checked set when the dragged row
@@ -1381,7 +1389,7 @@ export default function LibraryPage() {
     // Drop it into the collection currently in view, mirroring what
     // "New item" does — but skip the "unfiled" pseudo-collection.
     if (collectionParam && collectionParam !== "unfiled") {
-      await setItemCollections(item.id, [collectionParam]);
+      await addItemToCollection(item.id, collectionParam);
     }
     // The item is created before the upload, so a failed upload would
     // otherwise leave an empty document behind. Roll it back on any
@@ -1479,15 +1487,10 @@ export default function LibraryPage() {
 
   /** Refresh, leave what failed selected so it can be tried again, and
    *  say how much that was. */
-  function onBulkDone(what: string, { total, failed, reasons }: BulkResult) {
+  function onBulkDone(what: string, result: BulkResult) {
     qc.invalidateQueries({ queryKey: ["items", slug] });
-    setCheckedIds(new Set(failed));
-    if (failed.length > 0) {
-      window.alert(
-        `Could not ${what.replace("#", `${failed.length} of ${total} items`)}:` +
-          `\n\n${reasons.join("\n")}`,
-      );
-    }
+    setCheckedIds(new Set(result.failed));
+    if (result.failed.length > 0) alertFailures(what, result);
   }
   const bulkTrash = useMutation({
     mutationFn: (ids: string[]) => runForEach(ids, deleteItem),
@@ -2070,9 +2073,15 @@ export default function LibraryPage() {
               {view === "library" ? (
                 <>
                   <BulkAddToCollection
-                    items={loadedItems.filter((i) => checkedIds.has(i.id))}
+                    count={checkedIds.size}
                     collections={collections.data ?? []}
-                    slug={slug}
+                    busy={fileIntoCollection.isPending}
+                    onPick={(collectionId) =>
+                      fileIntoCollection.mutate({
+                        collectionId,
+                        itemIds: [...checkedIds],
+                      })
+                    }
                   />
                   <BulkCopyToSpace
                     items={loadedItems.filter((i) => checkedIds.has(i.id))}
