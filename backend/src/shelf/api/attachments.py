@@ -6,9 +6,10 @@ Upload flow (three steps, no proxy through the API):
      presigned PUT URL. `uploaded_at` is null at this point.
   2. Client uploads the file body straight to object storage with that
      URL.
-  3. Client POSTs `/api/attachments/{id}/complete` so the backend
-     stamps `uploaded_at`. Without this step the row stays pending
-     forever; a periodic HEAD-check pass can prune true orphans.
+  3. Client POSTs `/api/attachments/{id}/complete` so the backend checks
+     the object is there and stamps `uploaded_at`. Without this step the
+     row stays pending until `cleanup-orphans` finishes it (the object
+     is there) or deletes it (it isn't).
 
 Inline / proxy uploads (only used by /api/v1/upload) set
 `uploaded_at` in the same transaction as the put_async call.
@@ -17,7 +18,7 @@ Inline / proxy uploads (only used by /api/v1/upload) set
 import logging
 import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Annotated, Literal
 from urllib.parse import quote
 
@@ -26,7 +27,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth.deps import get_current_user
@@ -46,7 +46,7 @@ from ..models import (
     Space,
     User,
 )
-from ..services import conversion, extraction, queue, resolve, storage
+from ..services import conversion, resolve, storage, uploads
 from ..services.audit import AuditAction, record, record_read
 from ..services.storage import attachment_storage_key
 from .items import user_names
@@ -671,6 +671,34 @@ async def get_processing(
     return AttachmentProcessingResponse.model_validate(proc)
 
 
+async def stored_size_or_error(att: Attachment) -> int:
+    """The size storage reports for the upload; 409 when the object isn't
+    there, 503 when storage gave no answer."""
+    try:
+        size = await storage.stored_size(att.storage_key)
+    except storage.StorageUnavailableError as e:
+        log.warning("storage lookup failed for attachment %s: %s", att.id, e)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Object storage can't be reached; try again later",
+        ) from e
+    if size is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Object not found in storage"
+        )
+    return size
+
+
+async def reload_attachment(
+    db: AsyncSession, attachment_id: uuid.UUID
+) -> Attachment:
+    """The row as it is now; 404 when it was deleted in the meantime."""
+    att = await db.get(Attachment, attachment_id, populate_existing=True)
+    if att is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Attachment not found")
+    return att
+
+
 @router.post(
     "/api/attachments/{attachment_id}/complete",
     response_model=AttachmentResponse,
@@ -682,66 +710,15 @@ async def complete_attachment(
 ) -> AttachmentResponse:
     """SPA-side parity with /api/v1/uploads/{id}/complete: the browser
     PUTs the body to the presigned URL, then calls this so the row
-    stops looking pending."""
-    att, item = await _resolve_attachment_and_item(
-        db, user, attachment_id, SPACE_ROLE_EDITOR
-    )
+    stops looking pending.
+
+    409 when storage has no such object, 503 when storage can't say; the
+    row stays pending in both. Completing twice is a no-op."""
+    att = await _resolve_attachment(db, user, attachment_id, SPACE_ROLE_EDITOR)
     if att.uploaded_at is None:
-        att.uploaded_at = datetime.now(UTC)
-        # The upload is logged here, when it's confirmed — registering a
-        # row is only an intent, and a repeat /complete is a no-op.
-        record(
-            db,
-            user,
-            AuditAction.attachment_upload,
-            space_id=item.space_id,
-            target_type="attachment",
-            target_id=att.id,
-            label=att.filename,
-            details={
-                "item_id": str(item.id),
-                "content_type": att.content_type,
-                "size_bytes": att.size_bytes,
-            },
-        )
-        jobs = await extraction.mark_for_processing(db, att)
-        # Eagerly snapshot the just-uploaded blob to its `.original`
-        # sibling so any later worker rewrite (OCR, future passes) is
-        # reversible. PDF-only — non-PDFs aren't mutated by any worker
-        # so the snapshot would be storage cost without payoff. Best-
-        # effort: a snapshot failure shouldn't block the upload from
-        # being marked complete.
-        if att.content_type == "application/pdf":
-            try:
-                made = await storage.ensure_original(att.storage_key)
-            except Exception:
-                made = False
-                log.exception(
-                    "snapshot of original failed for %s; row stays without "
-                    "original_preserved_at and Restore stays unavailable",
-                    att.id,
-                )
-            if made:
-                now = datetime.now(UTC)
-                await db.execute(
-                    pg_insert(AttachmentProcessing)
-                    .values(
-                        attachment_id=att.id,
-                        original_preserved_at=now,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                    .on_conflict_do_update(
-                        index_elements=[AttachmentProcessing.attachment_id],
-                        set_={
-                            "original_preserved_at": now,
-                            "updated_at": now,
-                        },
-                    )
-                )
-        await db.commit()
-        await queue.dispatch(jobs)
-        await db.refresh(att)
+        size = await stored_size_or_error(att)
+        await uploads.finish_upload(db, user, att.id, size)
+        att = await reload_attachment(db, att.id)
     return (await attachment_responses(db, [att]))[0]
 
 

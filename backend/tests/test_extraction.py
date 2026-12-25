@@ -19,6 +19,8 @@ from obstore.store import MemoryStore
 
 from shelf.services import storage
 
+from .helpers import store_upload
+
 
 @pytest.fixture(autouse=True)
 def memory_store() -> Any:
@@ -133,6 +135,7 @@ async def test_extract_attachment_writes_text_and_status(
             json={"filename": "p.pdf", "content_type": "application/pdf"},
         )
     ).json()["attachment"]
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
 
     # Drop a real PDF body at the storage key the registration
@@ -218,6 +221,7 @@ async def test_extract_marks_skipped_for_non_pdf(
             json={"filename": "n.txt", "content_type": "text/plain"},
         )
     ).json()["attachment"]
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
 
     from shelf.db import session_factory
@@ -272,7 +276,9 @@ async def test_complete_publishes_extract_for_pdf(
         )
     ).json()["attachment"]
 
+    await store_upload(pdf["id"])
     await client.post(f"/api/attachments/{pdf['id']}/complete")
+    await store_upload(txt["id"])
     await client.post(f"/api/attachments/{txt['id']}/complete")
 
     assert calls == [uuid.UUID(pdf["id"])]
@@ -305,6 +311,7 @@ async def test_fulltext_scope_finds_pdf_body_match(
             json={"filename": "p.pdf", "content_type": "application/pdf"},
         )
     ).json()["attachment"]
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
 
     # Inject one per-page row — the fulltext scope queries
@@ -377,6 +384,7 @@ async def test_fulltext_hits_returns_per_page_snippets(
             json={"filename": "p.pdf", "content_type": "application/pdf"},
         )
     ).json()["attachment"]
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
 
     from shelf.db import session_factory
@@ -445,6 +453,7 @@ async def test_fulltext_hits_substring_matches_inside_word(
             json={"filename": "p.pdf", "content_type": "application/pdf"},
         )
     ).json()["attachment"]
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
 
     from shelf.db import session_factory
@@ -507,6 +516,7 @@ async def test_fulltext_hits_escapes_html_special_chars(
             json={"filename": "p.pdf", "content_type": "application/pdf"},
         )
     ).json()["attachment"]
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
 
     from shelf.db import session_factory

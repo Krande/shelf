@@ -75,15 +75,23 @@ export default function AttachmentsList({
 
   const upload = useMutation({
     mutationFn: async (files: File[]) => {
+      // One failure doesn't hold up the other files.
+      const failed: string[] = [];
       for (const f of files) {
-        await uploadAttachment(itemId, f);
+        try {
+          await uploadAttachment(itemId, f);
+        } catch (e) {
+          failed.push(`${f.name}: ${(e as Error).message}`);
+        }
       }
+      if (failed.length > 0) throw new Error(failed.join("\n"));
     },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["attachments", itemId] });
-      setError(null);
-    },
+    onSuccess: () => setError(null),
     onError: (e: Error) => setError(e.message),
+    // After a failure too: other files may be in, and an unconfirmed one
+    // is listed as pending.
+    onSettled: () =>
+      qc.invalidateQueries({ queryKey: ["attachments", itemId] }),
   });
 
   const remove = useMutation({
@@ -183,7 +191,7 @@ export default function AttachmentsList({
       </div>
 
       {error && (
-        <p className="mb-1 text-xs text-red-500" role="alert">
+        <p className="mb-1 whitespace-pre-line text-xs text-red-500" role="alert">
           {error}
         </p>
       )}

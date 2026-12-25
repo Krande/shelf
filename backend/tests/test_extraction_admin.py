@@ -18,6 +18,8 @@ from obstore.store import MemoryStore
 
 from shelf.services import storage
 
+from .helpers import store_upload
+
 
 @pytest.fixture(autouse=True)
 def memory_store() -> Any:
@@ -56,6 +58,7 @@ async def _make_pdf_attachment(
             json={"filename": f"{title}.pdf", "content_type": "application/pdf"},
         )
     ).json()["attachment"]
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
     return att
 
@@ -261,6 +264,7 @@ async def test_rescan_one_rejects_non_pdf(
             json={"filename": "n.txt", "content_type": "text/plain"},
         )
     ).json()["attachment"]
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
 
     r = await client.post(

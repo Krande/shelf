@@ -100,6 +100,7 @@ import {
   UPLOAD_ACCEPT,
   UPLOAD_EXTENSION,
   uploadAttachment,
+  UploadUnconfirmedError,
 } from "@/api/attachments";
 import { itemTypeLabel, type ItemType } from "@/api/itemFields";
 import { useDebounce } from "@/hooks/useDebounce";
@@ -1341,11 +1342,13 @@ export default function LibraryPage() {
       await setItemCollections(item.id, [collectionParam]);
     }
     // The item is created before the upload, so a failed upload would
-    // otherwise leave an empty document behind. Roll it back on any
-    // failure, then rethrow so the caller can report it.
+    // otherwise leave an empty document behind. Roll it back, then
+    // rethrow so the caller can report it. Not when the file did arrive
+    // and only its confirmation failed: the document isn't empty then.
     try {
       await uploadAttachment(item.id, file);
     } catch (e) {
+      if (e instanceof UploadUnconfirmedError) throw e;
       try {
         await deleteItem(item.id);
       } catch {
