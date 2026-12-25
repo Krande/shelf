@@ -17,11 +17,12 @@ that — narrowing to one space, the match itself, what is left out, the
 order, the cap — lives here so the three cannot drift apart.
 
 Every query is bounded by the `reachable` spaces the caller passes in,
-so these answer "can *I* see this document", never "does anyone have it".
+and by `collections` when a token is limited to some, so these answer
+"can *I* see this document", never "does anyone have it".
 """
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Annotated
 
 from fastapi import HTTPException, Query, status
@@ -29,7 +30,14 @@ from pydantic import BaseModel
 from sqlalchemy import ColumnElement, Select, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import Attachment, Item, Space, StandardFamily, StandardRevision
+from ..models import (
+    Attachment,
+    Item,
+    ItemCollection,
+    Space,
+    StandardFamily,
+    StandardRevision,
+)
 
 # Upper bound on matches per lookup. One document normally resolves to a
 # handful of rows (its copies across spaces), and every caller either
@@ -106,6 +114,19 @@ def _is_pdf_attachment() -> ColumnElement[bool]:
     )
 
 
+def _filed_in(collections: Collection[uuid.UUID] | None) -> list[ColumnElement[bool]]:
+    """Only items in one of `collections`; None is no such limit."""
+    if collections is None:
+        return []
+    return [
+        Item.id.in_(
+            select(ItemCollection.item_id).where(
+                ItemCollection.collection_id.in_(collections)
+            )
+        )
+    ]
+
+
 def _attachments_in(
     reachable: Reachable, *, completed_only: bool
 ) -> Select[tuple[uuid.UUID, str, uuid.UUID, uuid.UUID]]:
@@ -132,7 +153,12 @@ async def _attachment_matches(
 
 
 async def attachments_by_sha256(
-    db: AsyncSession, reachable: Reachable, sha256: str, *, completed_only: bool
+    db: AsyncSession,
+    reachable: Reachable,
+    sha256: str,
+    *,
+    completed_only: bool,
+    collections: Collection[uuid.UUID] | None = None,
 ) -> list[AttachmentMatch]:
     """Attachments carrying exactly these bytes, oldest first, so a link
     keeps opening the same file when a copy is made later.
@@ -144,7 +170,7 @@ async def attachments_by_sha256(
     """
     stmt = (
         _attachments_in(reachable, completed_only=completed_only)
-        .where(Attachment.sha256 == sha256.lower())
+        .where(Attachment.sha256 == sha256.lower(), *_filed_in(collections))
         .order_by(Attachment.created_at, Attachment.id)
     )
     return await _attachment_matches(db, stmt)
@@ -181,7 +207,13 @@ async def attachments_by_edition(
 
 
 async def edition_items(
-    db: AsyncSession, reachable: Reachable, body: str, designation: str, label: str
+    db: AsyncSession,
+    reachable: Reachable,
+    body: str,
+    designation: str,
+    label: str,
+    *,
+    collections: Collection[uuid.UUID] | None,
 ) -> list[tuple[uuid.UUID, uuid.UUID, str]]:
     """`(item_id, space_id, label)` of the items that are this edition,
     oldest first. The same edition legitimately lives in more than one
@@ -195,6 +227,7 @@ async def edition_items(
                 *_edition_filter(body, designation, label),
                 Item.deleted_at.is_(None),
                 Item.space_id.in_(reachable),
+                *_filed_in(collections),
             )
             .order_by(Item.created_at, Item.id)
             .limit(RESOLVE_LIMIT)
