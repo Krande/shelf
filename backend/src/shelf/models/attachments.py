@@ -45,8 +45,8 @@ class Attachment(UUIDPK, Timestamps, Base):
     Lifecycle: register → PUT to bucket → complete.
 
     `uploaded_at` is null while the row is registered but the object
-    hasn't been confirmed; clients (or a periodic HEAD-check pass)
-    set it to mark the attachment ready. Inline /api/v1/upload sets
+    hasn't been confirmed; /complete (or the clean-up of stale pending
+    rows) sets it once storage has the object. Inline /api/v1/upload sets
     it as part of the same request because the proxy actually wrote
     the bytes. Existing rows from before the column existed are
     backfilled so they don't appear pending.

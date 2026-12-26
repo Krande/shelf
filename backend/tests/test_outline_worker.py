@@ -22,6 +22,8 @@ from sqlalchemy import select
 
 from shelf.services import storage
 
+from .helpers import store_upload
+
 
 @pytest.fixture(autouse=True)
 def memory_store() -> Any:
@@ -51,6 +53,7 @@ async def _make_pdf_attachment(
             json={"filename": "p.pdf", "content_type": "application/pdf"},
         )
     ).json()["attachment"]
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
 
     from shelf.db import session_factory

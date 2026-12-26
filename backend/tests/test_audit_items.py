@@ -16,7 +16,7 @@ from shelf.api import attachments as attachments_api
 from shelf.config import settings
 from shelf.services import storage
 
-from .helpers import login, serve_objects
+from .helpers import login, serve_objects, store_upload
 
 ADMIN = "admin@example.com"
 
@@ -69,6 +69,7 @@ async def _attachment(
     assert r.status_code == 201, r.text
     att = r.json()["attachment"]
     if complete:
+        await store_upload(att["id"])
         done = await client.post(f"/api/attachments/{att['id']}/complete")
         assert done.status_code == 200, done.text
         att = done.json()

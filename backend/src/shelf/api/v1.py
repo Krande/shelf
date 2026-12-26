@@ -54,10 +54,10 @@ from ..models import (
     ItemCollection,
     Space,
 )
-from ..services import extraction, queue, resolve, storage
+from ..services import extraction, queue, resolve, storage, uploads
 from ..services.audit import AuditAction, item_label, record, record_read
 from ..services.storage import attachment_storage_key
-from .attachments import resolve_version
+from .attachments import reload_attachment, resolve_version, stored_size_or_error
 from .items import _SNIPPET_PAD, ScopeQuery, SearchScope, _escape_ilike, _parse_search
 from .standards import (
     LinkRevisionRequest,
@@ -960,8 +960,8 @@ async def uploads_register(
     The attachment row is created immediately with `uploaded_at = NULL`
     and is intentionally visible right away — the migration script
     needs to be able to look up the row by attachment id when it later
-    calls /complete. Orphan rows from a client that never PUTs can be
-    pruned with a periodic HEAD-check pass.
+    calls /complete. Rows from a client that never PUTs are removed by
+    the `cleanup-orphans` sweep.
     """
     item, created_item = await _resolve_or_create_item(
         db,
@@ -1027,11 +1027,14 @@ async def uploads_complete(
     """Set `uploaded_at` once the client has PUT the body to the
     presigned URL.
 
-    Pass `?verify=true` to HEAD the bucket first — useful for the
-    migration script as a belt-and-braces check that the
-    server-side CopyObject actually wrote the right number of bytes.
-    Idempotent: completing an already-complete attachment is a
-    no-op.
+    Storage is asked for the object first, and the size it reports
+    replaces the one given at registration. 409 when the object isn't
+    there, 503 when storage can't be reached; the attachment stays
+    pending in both cases, and the call can be repeated.
+
+    Idempotent: completing an already-complete attachment is a no-op
+    that doesn't ask storage. Pass `?verify=true` to check the object of
+    a completed attachment as well, with the same 409 and 503.
     """
     att = await db.get(Attachment, attachment_id)
     if att is None:
@@ -1047,27 +1050,16 @@ async def uploads_complete(
         db, auth, item, SPACE_ROLE_EDITOR, label="Attachment not found"
     )
 
-    if verify:
-        try:
-            head = await storage.head_object(att.storage_key)
-        except Exception as e:
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                f"Object not found in storage: {e}",
-            ) from e
-        # Trust the bucket's reported size over what the client
-        # claimed at register time — the bucket is authoritative.
-        observed = head.get("size")
-        if isinstance(observed, int):
-            att.size_bytes = observed
-
     if att.uploaded_at is None:
-        att.uploaded_at = _utcnow()
-        jobs = await extraction.mark_for_processing(db, att)
-        _audit_upload(db, auth, item, att)
-        await db.commit()
-        await queue.dispatch(jobs)
-        await db.refresh(att)
+        size = await stored_size_or_error(att)
+        # No `.original` snapshot on this route, as for /api/v1/upload.
+        await uploads.finish_upload(
+            db, auth.user, att.id, size, via="api", keep_original=False
+        )
+        att = await reload_attachment(db, att.id)
+    elif verify:
+        # The bucket's size over the recorded one, in the answer only.
+        att.size_bytes = await stored_size_or_error(att)
     return att
 
 

@@ -27,6 +27,8 @@ from shelf.db import session_factory
 from shelf.models import ApiToken, AttachmentDerivation, AttachmentProcessing, User
 from shelf.services import storage
 
+from .helpers import store_upload
+
 
 async def _login(client: AsyncClient, email: str = "alice@example.com") -> str:
     await client.post("/auth/dev-login", json={"email": email})
@@ -47,6 +49,7 @@ async def _make_pdf_attachment(client: AsyncClient, slug: str) -> dict:
             json={"filename": "p.pdf", "content_type": "application/pdf"},
         )
     ).json()["attachment"]
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
     return att
 
@@ -349,10 +352,16 @@ async def test_http_backend_round_trips_against_real_endpoints(
 # ── Derivation writes ───────────────────────────────────────────────────────
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def memory_store(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Keeps attachment setup off the network: /complete HEADs the object."""
+    """Keeps attachment setup off the network: /complete HEADs the object.
+    No `.original` snapshot there: it would create the processing row."""
     storage._store = MemoryStore()
+
+    async def no_snapshot(_key: str) -> bool:
+        return False
+
+    monkeypatch.setattr(storage, "ensure_original", no_snapshot)
 
     async def fake_presign(key: str, **_: object) -> str:
         return f"https://memory/{key}"

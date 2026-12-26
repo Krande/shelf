@@ -9,11 +9,34 @@ NATS isn't required.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
 
 import pytest
 from httpx import AsyncClient
+from obstore.store import MemoryStore
 
 from shelf.config import settings
+from shelf.services import storage
+
+from .helpers import store_upload
+
+
+@pytest.fixture(autouse=True)
+def memory_store(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """In-memory bucket. No `.original` snapshot on /complete: it would
+    create the processing row these tests seed themselves."""
+    storage._store = MemoryStore()
+
+    async def fake_presign(key: str, **_: object) -> str:
+        return f"https://memory/{key}"
+
+    async def no_snapshot(_key: str) -> bool:
+        return False
+
+    monkeypatch.setattr(storage, "ensure_original", no_snapshot)
+    monkeypatch.setattr(storage, "presign_upload", fake_presign)
+    yield
+    storage.reset_store()
 
 
 @pytest.fixture(autouse=True)
@@ -48,6 +71,7 @@ async def _make_pdf_attachment(client: AsyncClient, slug: str) -> dict:
         )
     ).json()["attachment"]
     # Mark uploaded so the admin scope filter picks the row up.
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
     return att
 
@@ -169,6 +193,7 @@ async def test_trigger_rejects_non_pdf(
             json={"filename": "n.txt", "content_type": "text/plain"},
         )
     ).json()["attachment"]
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
 
     r = await client.post(f"/api/attachments/{att['id']}/processing/ocr")

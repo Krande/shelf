@@ -5,6 +5,7 @@ regardless of whether the backend is S3-compatible (Garage, AWS, MinIO),
 Azure Blob, GCS, or a local filesystem. The backend is chosen by config.
 """
 
+import asyncio
 import logging
 import secrets
 import uuid
@@ -14,6 +15,7 @@ from datetime import timedelta
 
 import httpx
 from obstore import copy_async, delete_async, head_async, sign_async
+from obstore.exceptions import NotFoundError
 from obstore.store import (
     AzureStore,
     GCSStore,
@@ -30,7 +32,15 @@ from ..models import Attachment, AttachmentDerivation
 
 DEFAULT_PRESIGN_TTL = timedelta(minutes=15)
 
+# How long one "is it there?" lookup may take. obstore retries a failing
+# store by itself, for minutes when connections hang.
+LOOKUP_TIMEOUT_SECONDS = 10.0
+
 log = logging.getLogger(__name__)
+
+
+class StorageUnavailableError(Exception):
+    """Storage gave no usable answer, so nothing is known about the object."""
 
 
 def _build_store(endpoint: str) -> ObjectStore:
@@ -136,6 +146,26 @@ async def presign_download_internal(
 async def head_object(key: str) -> dict[str, object]:
     meta = await head_async(get_store(), key)
     return dict(meta)
+
+
+async def stored_size(key: str) -> int | None:
+    """The object's size in bytes, or None when storage says it isn't there.
+
+    Unlike ``object_exists``, any other failure (store down, access
+    denied, timeout) raises ``StorageUnavailableError`` instead of
+    reading as "missing": callers delete or refuse things on that answer.
+    """
+    try:
+        head = await asyncio.wait_for(head_object(key), LOOKUP_TIMEOUT_SECONDS)
+        size = head["size"]
+        if not isinstance(size, int):
+            raise TypeError(f"no size in the answer for {key}")
+        return size
+    # obstore reports a 404 as the builtin; its own class covers the rest.
+    except (FileNotFoundError, NotFoundError):
+        return None
+    except Exception as e:
+        raise StorageUnavailableError(f"{type(e).__name__}: {e}") from e
 
 
 async def read_object(key: str) -> bytes:
@@ -436,6 +466,7 @@ __all__ = [
     "MemoryStore",
     "ObjectStore",
     "S3Store",
+    "StorageUnavailableError",
     "attachment_blob_keys",
     "copy_object",
     "delete_attachment_blobs",
@@ -455,5 +486,6 @@ __all__ = [
     "read_object",
     "reset_store",
     "restore_from_original",
+    "stored_size",
     "stream_object",
 ]
