@@ -559,6 +559,13 @@ Filing a revision uses the same family lookup the SPA does, matched
 case-insensitively on issuing body + designation, so editions loaded by an
 importer and editions filed by hand land in one revision history.
 
+A token's space and collection allow-lists apply to every route. A space outside
+them answers 404, exactly as if it didn't exist; an item or collection outside the
+collection list answers 403. Lists, searches and lookups leave out what the token
+can't read. `PUT /items/{id}/collections` replaces only the memberships the token
+can see and keeps the others. A new route needs a case in
+`backend/tests/test_token_limits.py`, which fails until it has one.
+
 ## Deployment
 
 The application image is published to the GitHub Container Registry on each
