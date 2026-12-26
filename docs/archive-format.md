@@ -17,6 +17,7 @@ alpha.pdf                  ← documents filed in the exported collection itself
 Mid/both.pdf               ← one folder per subcollection
 Mid/Leaf/beta.pdf
 _MISSING_FILES.txt         ← only if some PDF couldn't be read from storage
+_LEFT_OUT_FILES.txt        ← only if some files are of a type not included
 index.json                 ← always the last entry
 ```
 
@@ -29,6 +30,11 @@ index.json                 ← always the last entry
 - **Entries are stored, not deflated.** Each one carries a data descriptor,
   because the archive is streamed as it is built. Any ZIP reader handles
   this. A reader may also accept an archive that was re-compressed.
+- **Only PDFs and files Shelf converts to PDF are included**, the latter as
+  uploaded. Other uploaded files (CSV, ZIP, …) are left out, and
+  `_LEFT_OUT_FILES.txt` names them, one `document title: filename` per line.
+- **The two `.txt` lists are for people.** The index doesn't name them, and an
+  importer ignores them, like any other entry the index doesn't name.
 - **Names are not authoritative.** Folder and file names are sanitised and
   de-duplicated (`report (2).pdf`). A reader locates files by the `path` the
   index gives, never by parsing names.
@@ -134,10 +140,16 @@ finished.
   - A document filed in no collection goes under the import target.
 - **Tags** are matched by name, case-insensitively, and created when
   missing. Only newly created documents get them.
-- **Files** are uploaded unless the document already has an uploaded
-  attachment with the same `sha256` or the same `filename`. They become the
-  new attachment's original, and the importing instance runs its own
-  extraction, OCR and outlining on them.
+- **Files** are uploaded unless the document already has them. They become
+  the new attachment's original, and the importing instance runs its own
+  extraction, OCR and outlining on them. Only attachments whose upload
+  finished count:
+  - Where the archive and the attachment both have a `sha256`, it alone
+    decides. Two different files with the same `filename` are two files, and
+    the same bytes under another name are already there.
+  - Where either has none, the `filename` decides, and each attachment
+    accounts for one file. If the archive has two files of one name and the
+    document one attachment of that name, one of them is uploaded.
 - **Notes** are recreated on newly created documents, authored by the
   person importing, with their visibility kept. An unknown visibility is
   read as `private`, so a note never becomes more widely readable by

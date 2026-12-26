@@ -10,6 +10,8 @@ from obstore.store import MemoryStore
 
 from shelf.services import storage
 
+from .helpers import store_upload
+
 
 @pytest.fixture(autouse=True)
 def memory_store() -> None:
@@ -506,6 +508,7 @@ async def test_v1_uploads_complete_stamps_uploaded_at(
     ).json()
     att_id = reg["attachment"]["id"]
 
+    await store_upload(att_id)
     r = await client.post(
         f"/api/v1/uploads/{att_id}/complete",
         headers={"Authorization": f"Bearer {plaintext}"},
@@ -958,6 +961,7 @@ async def test_v1_create_collection_scoped_token_must_pass_parent(
         client,
         scopes=["upload"],
         allowed_collection_ids=[aster["id"]],
+        include_descendants=True,
     )
 
     client.cookies.clear()

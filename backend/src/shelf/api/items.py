@@ -48,13 +48,13 @@ from ..models import (
     ItemCollection,
     ItemTag,
     Space,
-    SpaceStandardPin,
     StandardRevision,
     Tag,
     User,
 )
 from ..services import storage
 from ..services.audit import AuditAction, item_label, record
+from ..services.pins import effective_pins
 
 router = APIRouter(tags=["items"])
 
@@ -270,7 +270,8 @@ class RevisionFilter(StrEnum):
     siblings — a project library that answers "which edition do we build
     to" rather than listing five. `all` reveals them again. Standards the
     space has no pin for are unaffected either way, as are items that
-    aren't revisions of anything.
+    aren't revisions of anything, and items in the trash. A pin whose own
+    document can't be shown here (see `services/pins.py`) hides nothing.
     """
 
     pinned = "pinned"
@@ -558,18 +559,22 @@ async def list_items(
         # Hide the revisions this space passed over. Phrased as "there is
         # a pin for my family naming a different item", so a family with
         # no pin keeps every revision and the pinned item keeps itself.
+        # Only pins whose own item can be shown count, or a family could
+        # disappear altogether. And only active items are hidden: a pin
+        # chooses what the library shows, while someone looking through
+        # the trash needs to find whatever is in it.
+        pins = effective_pins(space.id, sources).subquery()
         stmt = stmt.where(
-            ~select(StandardRevision.item_id)
-            .join(
-                SpaceStandardPin,
-                SpaceStandardPin.family_id == StandardRevision.family_id,
+            or_(
+                Item.deleted_at.is_not(None),
+                ~select(StandardRevision.item_id)
+                .join(pins, pins.c.family_id == StandardRevision.family_id)
+                .where(
+                    StandardRevision.item_id == Item.id,
+                    pins.c.item_id != Item.id,
+                )
+                .exists(),
             )
-            .where(
-                StandardRevision.item_id == Item.id,
-                SpaceStandardPin.space_id == space.id,
-                SpaceStandardPin.item_id != Item.id,
-            )
-            .exists()
         )
     if status_ is ItemStatus.active:
         stmt = stmt.where(Item.deleted_at.is_(None))

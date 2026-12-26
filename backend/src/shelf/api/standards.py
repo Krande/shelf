@@ -48,6 +48,7 @@ from ..models import (
     User,
 )
 from ..services.audit import AuditAction, record
+from ..services.pins import effective_pins
 
 router = APIRouter(tags=["standards"])
 
@@ -181,7 +182,14 @@ async def item_revisions(
             db, target, user.id, SPACE_ROLE_VIEWER, label="Space not found"
         )
         assert target is not None
-        pin = await db.get(SpaceStandardPin, (target.id, family.id))
+        sources = await item_source_space_ids(db, target.id)
+        pin = (
+            await db.execute(
+                effective_pins(target.id, sources).where(
+                    SpaceStandardPin.family_id == family.id
+                )
+            )
+        ).scalar_one_or_none()
         pinned_item_id = pin.item_id if pin is not None else None
 
     rows = (
@@ -424,10 +432,10 @@ async def list_pins(
 ) -> list[PinResponse]:
     """The revisions this space has chosen, one per standard.
 
-    Filtered to what the space can actually see: dropping a subscription
-    leaves its pins in place so re-subscribing restores them, and those
-    rows would otherwise show up here naming items the space can no
-    longer open.
+    Filtered to the pins that apply (`services/pins.py`): dropping a
+    subscription leaves its pins in place so re-subscribing restores
+    them, and those rows would otherwise show up here naming items the
+    space can no longer open.
     """
     space = (
         await db.execute(select(Space).where(Space.slug == slug))
@@ -440,18 +448,9 @@ async def list_pins(
     sources = await item_source_space_ids(db, space.id)
     rows = (
         await db.execute(
-            select(SpaceStandardPin, StandardFamily, StandardRevision)
+            effective_pins(space.id, sources)
             .join(StandardFamily, StandardFamily.id == SpaceStandardPin.family_id)
-            .join(
-                StandardRevision,
-                StandardRevision.item_id == SpaceStandardPin.item_id,
-            )
-            .join(Item, Item.id == SpaceStandardPin.item_id)
-            .where(
-                SpaceStandardPin.space_id == space.id,
-                Item.deleted_at.is_(None),
-                Item.space_id.in_(sources),
-            )
+            .add_columns(StandardFamily, StandardRevision)
             .order_by(StandardFamily.body, StandardFamily.designation)
         )
     ).all()

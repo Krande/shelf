@@ -656,11 +656,11 @@ async def test_pdf_zip_summary_counts_without_fetching(
     url = f"/api/spaces/{slug}/attachments-zip/summary"
     r = await client.get(url, params={"collection": coll})
     assert r.status_code == 200, r.text
-    assert r.json() == {"items": 2, "files": 2}
+    assert r.json() == {"items": 2, "files": 2, "left_out": 0}
     r = await client.get(url, params={"collection": empty})
-    assert r.json() == {"items": 0, "files": 0}
+    assert r.json() == {"items": 0, "files": 0, "left_out": 0}
     r = await client.get(url, params={"item": [b["id"]]})
-    assert r.json() == {"items": 1, "files": 0}
+    assert r.json() == {"items": 1, "files": 0, "left_out": 0}
     assert (await client.get(url)).status_code == 400
 
 

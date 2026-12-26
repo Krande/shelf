@@ -16,7 +16,7 @@ from obstore.store import MemoryStore
 from shelf.config import settings
 from shelf.services import storage
 
-from .helpers import login
+from .helpers import login, store_upload
 
 ADMIN = "admin@example.com"
 
@@ -154,6 +154,7 @@ async def test_register_is_not_an_upload_but_complete_is(
     assert created["via"] == "api"
     assert await _events(client, "attachment.upload") == []
 
+    await store_upload(att_id)
     r = await client.post(
         f"/api/v1/uploads/{att_id}/complete", headers=_auth(token)
     )
@@ -504,6 +505,7 @@ async def _pdf(
             json={"filename": "scan.pdf", "content_type": content_type},
         )
     ).json()["attachment"]
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
     return dict(att)
 

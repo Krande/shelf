@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { fireEvent, screen } from "@testing-library/react";
 import AttachmentsList from "./AttachmentsList";
 import { mockFetch, renderWithProviders } from "@/test/utils";
 
@@ -78,5 +78,40 @@ describe("AttachmentsList", () => {
     );
     // Neither has a PDF yet, so neither opens in the reader.
     expect(screen.queryByRole("button", { name: "Open in reader" })).toBeNull();
+  });
+
+  it("names each file that failed, and still uploads the others", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === "https://store/put") return new Response(null);
+        if (url.endsWith("/complete")) {
+          seen.push(url);
+          return new Response("{}", { status: url.includes("bad") ? 404 : 200 });
+        }
+        if (init?.method === "POST") {
+          const { filename } = JSON.parse(init.body as string);
+          return new Response(
+            JSON.stringify({
+              attachment: { ...PDF, id: filename },
+              upload_url: "https://store/put",
+            }),
+          );
+        }
+        return new Response(JSON.stringify(seen.length === 2 ? [PDF] : []));
+      }),
+    );
+    const { container } = renderWithProviders(<AttachmentsList itemId="item-1" />);
+    fireEvent.change(container.querySelector("input[type=file]")!, {
+      target: { files: [new File(["a"], "bad.pdf"), new File(["b"], "good.pdf")] },
+    });
+
+    expect(
+      await screen.findByText(/bad\.pdf: The file arrived, but/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/good\.pdf:/)).toBeNull();
+    // Listed again although one failed.
+    expect(await screen.findByText("paper.pdf")).toBeInTheDocument();
   });
 });

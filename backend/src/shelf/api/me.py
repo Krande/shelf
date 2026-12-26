@@ -1,10 +1,12 @@
+import asyncio
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth.deps import get_current_user, get_session_claims
@@ -18,7 +20,9 @@ from ..auth.spaces import (
 )
 from ..db import get_session
 from ..models import Attachment, Identity, Item, Space, SpaceMembership, User
-from ..services import storage
+from ..services import storage, uploads
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(tags=["auth"])
 
@@ -185,7 +189,14 @@ async def my_spaces(
 
 
 class OrphanCleanupResult(BaseModel):
+    # Pending rows without an object, removed.
     deleted: int
+    # Pending rows whose object had arrived, now completed.
+    finished: int
+
+
+# Storage lookups the clean-up runs at once.
+_CLEANUP_LOOKUPS = 8
 
 
 @router.post(
@@ -197,13 +208,14 @@ async def cleanup_orphan_attachments(
     db: Annotated[AsyncSession, Depends(get_session)],
     older_than_minutes: Annotated[int, Query(ge=1, le=24 * 60)] = 60,
 ) -> OrphanCleanupResult:
-    """Delete attachment rows still pending (uploaded_at NULL) on items
+    """Settle attachment rows still pending (uploaded_at NULL) on items
     in spaces the caller can write to.
 
-    Pending rows happen when a client crashes between /register and
-    PUT, or between PUT and /complete — the row sticks around showing
-    "(pending)" forever. This is the user-driven sweep; a future
-    cron job can run the same logic across all users.
+    Pending rows happen when a client goes away between /register and
+    PUT, or between PUT and /complete. Storage is asked about each: when
+    the object is there the upload is finished as /complete would (a PUT
+    is atomic, so an object that exists is whole), when it is missing the
+    row is deleted. A row storage gives no answer for is left alone.
 
     `older_than_minutes` (default 60) protects in-flight uploads from
     getting reaped mid-PUT.
@@ -211,7 +223,7 @@ async def cleanup_orphan_attachments(
     cutoff = datetime.now(UTC) - timedelta(minutes=older_than_minutes)
     rows = (
         await db.execute(
-            select(Attachment)
+            select(Attachment.id, Attachment.storage_key)
             .join(Item, Item.id == Attachment.item_id)
             .join(Space, Space.id == Item.space_id)
             .where(
@@ -222,13 +234,41 @@ async def cleanup_orphan_attachments(
                 Attachment.created_at < cutoff,
             )
         )
-    ).scalars().all()
+    ).all()
+    # Ends the read, so no transaction stays open during the lookups.
+    await db.commit()
 
-    # Most pending rows have no body in the bucket (that's why they're
-    # pending), so a failed object delete is expected and only logged.
-    async with storage.delete_attachment_blobs(db, [a.id for a in rows]):
-        for att in rows:
-            await db.delete(att)
-        await db.commit()
-    deleted = len(rows)
-    return OrphanCleanupResult(deleted=deleted)
+    slots = asyncio.Semaphore(_CLEANUP_LOOKUPS)
+
+    async def look_up(key: str) -> int | None | storage.StorageUnavailableError:
+        async with slots:
+            try:
+                return await storage.stored_size(key)
+            except storage.StorageUnavailableError as e:
+                log.warning("clean-up: no answer about %s: %s", key, e)
+                return e
+
+    sizes = await asyncio.gather(*(look_up(key) for _, key in rows))
+
+    finished = 0
+    missing: list[uuid.UUID] = []
+    for (attachment_id, _), size in zip(rows, sizes, strict=True):
+        if size is None:
+            missing.append(attachment_id)
+        elif isinstance(size, int):
+            finished += await uploads.finish_upload(db, user, attachment_id, size)
+
+    # Still pending is checked again by the DELETE itself: a row completed
+    # since the query must keep its place and its object.
+    gone = (
+        await db.execute(
+            delete(Attachment)
+            .where(Attachment.id.in_(missing), Attachment.uploaded_at.is_(None))
+            .returning(Attachment.storage_key)
+            .execution_options(synchronize_session=False)
+        )
+    ).scalars().all()
+    await db.commit()
+    # For a PUT that landed after the lookup; normally there is nothing.
+    await storage.delete_objects(gone)
+    return OrphanCleanupResult(deleted=len(gone), finished=finished)

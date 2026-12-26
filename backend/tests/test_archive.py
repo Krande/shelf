@@ -33,7 +33,7 @@ from shelf.models import (
 )
 from shelf.services import storage
 
-from .helpers import login, serve_objects
+from .helpers import login, serve_objects, store_upload
 
 ADMIN = "admin@example.com"
 FIXTURES = Path(__file__).parent / "fixtures" / "archive"
@@ -110,6 +110,7 @@ async def _pdf(client: AsyncClient, item_id: str, filename: str) -> str:
     )
     assert r.status_code == 201, r.text
     att_id = str(r.json()["attachment"]["id"])
+    await store_upload(att_id)
     r = await client.post(f"/api/attachments/{att_id}/complete")
     assert r.status_code == 200, r.text
     return att_id
@@ -152,6 +153,7 @@ async def _upload_all(client: AsyncClient, plan: dict[str, Any]) -> list[str]:
         )
         assert r.status_code == 201, r.text
         att = r.json()["attachment"]["id"]
+        await store_upload(att)
         assert (await client.post(f"/api/attachments/{att}/complete")).status_code == 200
         if up.get("annotations"):
             r = await client.post(
@@ -269,6 +271,12 @@ async def test_archives_hold_the_original_never_a_derivation(
     """The PDF in an archive is the one that was uploaded: not Shelf's
     OCR'd or outlined version, and, where the live object was rewritten
     in place by an older version, the preserved .original copy."""
+
+    async def no_snapshot(_key: str) -> bool:
+        return False
+
+    monkeypatch.setattr(storage, "ensure_original", no_snapshot)
+
     await _admin(client, monkeypatch)
     slug = await _space(client, "src")
     item = await _item(client, slug, {"title": "Scanned"})
@@ -635,7 +643,7 @@ async def test_a_whole_space_round_trips(
             params={"whole_space": True},
         )
     ).json()
-    assert summary == {"items": 5, "files": 5}
+    assert summary == {"items": 5, "files": 5, "left_out": 0}
 
     zf, index = await _download(client, src["slug"], whole_space=True)
     assert index["scope"] == "space"
