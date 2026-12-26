@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import LibraryPage from "./LibraryPage";
 import type { Item } from "@/api/items";
@@ -246,5 +246,174 @@ describe("a bulk action", () => {
     expect(writes).toHaveLength(3);
     await waitFor(() => expect(listings).toBeGreaterThan(before));
     expect(await screen.findByText("1 selected")).toBeInTheDocument();
+  });
+});
+
+describe("filing documents in a collection", () => {
+  const folder = (id: string, name: string, position: number) => ({
+    id, space_id: "own", parent_id: null, name, position,
+  });
+  const FOLDERS = {
+    "GET /api/spaces/own/collections": [
+      folder("c-a", "Folder A", 0),
+      folder("c-b", "Folder B", 1),
+    ],
+  };
+  // What the page loaded. The server may know of more by now, so no
+  // request may say anything about a collection the user didn't pick.
+  const FILED = [
+    item("one", { collection_ids: ["c-a"] }),
+    item("two", { collection_ids: ["c-a", "c-b"] }),
+    item("three"),
+  ];
+  const add = (id: string, collection: string) => ({
+    method: "PUT",
+    path: `/api/items/${id}/collections/${collection}`,
+    body: undefined,
+  });
+  const remove = (id: string, collection: string) => ({
+    ...add(id, collection),
+    method: "DELETE",
+  });
+  const putB = (id: string) => `PUT /api/items/${id}/collections/c-b`;
+  const ALL_TO_B = {
+    [putB("one")]: undefined,
+    [putB("two")]: undefined,
+    [putB("three")]: undefined,
+  };
+
+  async function open(over: Record<string, unknown>, route = "/library") {
+    const writes = api({ ...FOLDERS, ...over }, FILED);
+    renderWithProviders(<LibraryPage />, { route });
+    await screen.findByText("Folder B");
+    await waitFor(() => expect(row("three")).not.toBeNull());
+    return writes;
+  }
+  const row = (id: string) => document.querySelector(`[data-item-row="${id}"]`)!;
+  const check = async (...ids: string[]) => {
+    for (const id of ids) {
+      await userEvent.click(
+        within(row(id) as HTMLElement).getByRole("checkbox", { name: "Select item" }),
+      );
+    }
+  };
+
+  function drag(id: string, onto: string) {
+    const data: Record<string, string> = {};
+    const dataTransfer = {
+      setData: (type: string, value: string) => {
+        data[type] = value;
+      },
+      getData: (type: string) => data[type] ?? "",
+    };
+    fireEvent.dragStart(row(id), { dataTransfer });
+    fireEvent.drop(screen.getByText(onto), { dataTransfer });
+  }
+  async function bulkAdd(to: string) {
+    await click("Add to collection");
+    await click(to);
+  }
+
+  // An entry of the detail panel's picker. The panel also shows the
+  // collections the item is in as buttons, below it.
+  const picker = (name: string) => screen.getAllByRole("button", { name })[0];
+
+  // Both ways of adding several documents at once.
+  const ways: [string, () => unknown][] = [
+    ["dragging", () => drag("one", "Folder B")],
+    ["the bulk action", () => bulkAdd("Folder B")],
+  ];
+
+  it.each(ways)("%s adds each to that collection only", async (_, act) => {
+    const writes = await open(ALL_TO_B);
+    await check("one", "two", "three");
+    const before = listings;
+    await act();
+    // "two" as well: the page's word that it is there may be old.
+    await waitFor(() => expect(writes).toHaveLength(3));
+    expect(writes).toEqual(["one", "two", "three"].map((id) => add(id, "c-b")));
+    await waitFor(() => expect(listings).toBeGreaterThan(before));
+    expect(screen.getByText("3 selected")).toBeInTheDocument();
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  it.each(ways)("%s says what failed and keeps it selected", async (_, act) => {
+    const writes = await open({
+      ...ALL_TO_B,
+      [putB("one")]: () => refuse("Item not found", 404),
+    });
+    await check("one", "two", "three");
+    const before = listings;
+    await act();
+    await waitFor(() =>
+      expect(alert).toHaveBeenCalledWith(
+        "Could not add 1 of 3 items to the collection:\n\nItem not found",
+      ),
+    );
+    expect(writes).toHaveLength(3);
+    await waitFor(() => expect(listings).toBeGreaterThan(before));
+    expect(await screen.findByText("1 selected")).toBeInTheDocument();
+    expect(
+      within(row("one") as HTMLElement).getByRole("checkbox", { name: "Select item" }),
+    ).toBeChecked();
+  });
+
+  it("leaves the selection alone when a row outside it can't be filed", async () => {
+    await open({ [putB("three")]: () => refuse("Item not found", 404) });
+    await check("one", "two");
+    drag("three", "Folder B");
+    await waitFor(() => expect(alert).toHaveBeenCalled());
+    expect(screen.getByText("2 selected")).toBeInTheDocument();
+  });
+
+  it("adds and removes only the one toggled in the detail panel", async () => {
+    const writes = await open(
+      { [putB("one")]: undefined, "DELETE /api/items/one/collections/c-a": undefined },
+      "/library?item=one",
+    );
+    await click("Add to collection");
+    const before = listings;
+    await click("Folder B");
+    await waitFor(() => expect(listings).toBeGreaterThan(before));
+    await userEvent.click(picker("Folder A"));
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes).toEqual([add("one", "c-b"), remove("one", "c-a")]);
+  });
+
+  it("says why a toggle in the detail panel failed, and undoes it", async () => {
+    const writes = await open(
+      { [putB("one")]: () => refuse("Collection not found", 404) },
+      "/library?item=one",
+    );
+    await click("Add to collection");
+    const before = listings;
+    await click("Folder B");
+    await waitFor(() =>
+      expect(alert).toHaveBeenCalledWith(
+        'Could not add to "Folder B": Collection not found',
+      ),
+    );
+    await waitFor(() => expect(listings).toBeGreaterThan(before));
+    // Unticked again, so the next click adds rather than removes.
+    await userEvent.click(picker("Folder B"));
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1]).toEqual(add("one", "c-b"));
+  });
+  it("saves the collections ticked and unticked in the form, no others", async () => {
+    const writes = await open(
+      {
+        // Filed in a third one since the page loaded.
+        "PATCH /api/items/one": item("one", { collection_ids: ["c-a", "c-new"] }),
+        [putB("one")]: undefined,
+        "DELETE /api/items/one/collections/c-a": undefined,
+      },
+      "/library?item=one",
+    );
+    await click("Edit");
+    await userEvent.click(await within(dialog()!).findByLabelText("Folder A"));
+    await userEvent.click(within(dialog()!).getByLabelText("Folder B"));
+    await click("Save");
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(writes.slice(1)).toEqual([add("one", "c-b"), remove("one", "c-a")]);
   });
 });

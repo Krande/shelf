@@ -1,6 +1,6 @@
 /** Opening the item form on an item, and writing back what it submits. */
 
-import { setItemCollections } from "@/api/collections";
+import { addItemToCollection, removeItemFromCollection } from "@/api/collections";
 import type { ItemType } from "@/api/itemFields";
 import { createItem, updateItem, type Item } from "@/api/items";
 import { listTags, resolveTagNames, setItemTags, tagNames, type Tag } from "@/api/tags";
@@ -53,9 +53,10 @@ function applied(current: string[], change: Change): string[] | null {
 /**
  * Create the item, or update `item` when given.
  *
- * Tags and collections are replaced as a whole by the API, so only the
- * user's own changes are applied, to what the server says the item has
- * now. A tag the form couldn't show is therefore never removed.
+ * Only the user's own changes are written. Collections are added and
+ * removed one by one; tags are replaced as a whole by the API, so there
+ * the changes are applied to what the server says the item has now. A
+ * tag the form couldn't show is therefore never removed.
  *
  * Tag names are resolved first: when that fails, nothing was written.
  * `onWritten` runs once the item itself is, so that a caller can retry a
@@ -91,8 +92,13 @@ export async function saveItem({
     : await createItem(slug, fields);
   onWritten?.(saved);
 
-  const collectionIds = applied(saved.collection_ids, form.collections);
-  if (collectionIds) await setItemCollections(saved.id, collectionIds);
+  const filedIn = new Set(saved.collection_ids);
+  for (const id of form.collections.added) {
+    if (!filedIn.has(id)) await addItemToCollection(saved.id, id);
+  }
+  for (const id of form.collections.removed) {
+    if (filedIn.has(id)) await removeItemFromCollection(saved.id, id);
+  }
   const tagIds = applied(saved.tag_ids, tagChange);
   if (tagIds) await setItemTags(saved.id, tagIds);
   return { item: saved, createdTags };

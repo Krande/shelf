@@ -129,6 +129,7 @@ export default function ItemDetail({
         <div className="flex items-center gap-1">
           {!trashed && canWrite && (
             <CollectionAddPopover
+              key={item.id}
               itemId={item.id}
               itemCollectionIds={item.collection_ids}
               collections={collections}
