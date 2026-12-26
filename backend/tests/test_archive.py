@@ -643,7 +643,7 @@ async def test_a_whole_space_round_trips(
             params={"whole_space": True},
         )
     ).json()
-    assert summary == {"items": 5, "files": 5}
+    assert summary == {"items": 5, "files": 5, "left_out": 0}
 
     zf, index = await _download(client, src["slug"], whole_space=True)
     assert index["scope"] == "space"

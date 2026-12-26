@@ -19,8 +19,9 @@ Re-importing is safe, and is how an interrupted import is finished:
                   into the archive's collections. New items record their
                   origin, which is what lets the next import spot them.
     files         a PDF is already there when the item has an uploaded
-                  attachment with the same SHA-256 or the same filename;
-                  only the others are asked for
+                  attachment with the same SHA-256; where either side
+                  has no hash, one with the same filename, each counting
+                  for one file. Only the others are asked for
 
     notes,        when the archive includes them, go onto the items this
     revisions     import created -- never onto ones already here, which is
@@ -34,6 +35,7 @@ Re-importing is safe, and is how an interrupted import is finished:
 
 import re
 import uuid
+from collections import Counter
 from itertools import batched
 from typing import Annotated, Any
 
@@ -44,6 +46,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..archive_format import (
     ArchiveCollection,
+    ArchiveFile,
     ArchiveFormatError,
     ArchiveIndex,
     parse_index,
@@ -383,6 +386,49 @@ async def _tag_items(
             db.add(ItemTag(item_id=targets[it.id].id, tag_id=tag.id))
 
 
+def _already_here(
+    files: list[ArchiveFile], attachments: list[tuple[str | None, str]]
+) -> set[str]:
+    """Paths of the archive's ``files`` for one item that are among its
+    ``attachments``, given as (SHA-256 if known, filename).
+
+    With a hash on both sides, the hash alone decides: two files of one
+    name are two files. The filename decides only when either side has no
+    hash, and then an attachment accounts for one file at most, so of two
+    files with the same name and one attachment, one is still missing.
+    """
+    left = Counter(attachments)
+    hashes = {sha for sha, _ in attachments if sha}
+    here: set[str] = set()
+
+    def take(f: ArchiveFile, *candidates: tuple[str | None, str]) -> None:
+        found = next((c for c in candidates if left[c] > 0), None)
+        if found is not None:
+            left[found] -= 1
+            here.add(f.path)
+
+    # By hash first, whatever the archive's order, so that what is left
+    # for the names is only what no hash accounts for. The same bytes
+    # twice are here even if attached once. An attachment of the file's
+    # own name is used up before one that was renamed.
+    by_hash = [f for f in files if f.sha256 in hashes]
+    for f in by_hash:
+        take(f, (f.sha256, f.filename))
+    for f in by_hash:
+        if f.path not in here:
+            take(f, *(c for c in left if c[0] == f.sha256))
+            here.add(f.path)
+    # Then by name. Files with a hash go first: only an attachment
+    # without one can be theirs, while a file without takes any.
+    for f in files:
+        if f.sha256 and f.path not in here:
+            take(f, (None, f.filename))
+    for f in files:
+        if not f.sha256:
+            take(f, *(c for c in left if c[1] == f.filename))
+    return here
+
+
 async def _uploads(
     db: AsyncSession,
     index: ArchiveIndex,
@@ -390,9 +436,9 @@ async def _uploads(
     created: set[uuid.UUID],
 ) -> tuple[list[ArchiveUpload], int]:
     """The archive's PDFs that aren't here yet."""
-    existing_ids = [targets[it.id].id for it in index.items if it.id not in created]
-    have_sha: dict[uuid.UUID, set[str]] = {}
-    have_name: dict[uuid.UUID, set[str]] = {}
+    # Each once: an id in two batches would count its attachments twice.
+    existing_ids = {targets[it.id].id for it in index.items if it.id not in created}
+    have: dict[uuid.UUID, list[tuple[str | None, str]]] = {}
     # Uploaded ones only: a row still pending is an upload that never
     # finished, and is exactly what a re-run should redo.
     for batch in batched(existing_ids, _IN_BATCH):
@@ -405,18 +451,23 @@ async def _uploads(
                 )
             )
         ).tuples():
-            if sha:
-                have_sha.setdefault(item_id, set()).add(sha)
-            have_name.setdefault(item_id, set()).add(filename)
+            have.setdefault(item_id, []).append((sha, filename))
+
+    # By the item they land on, as two of the archive's can be the same
+    # one here and then share its attachments.
+    wanted: dict[uuid.UUID, list[ArchiveFile]] = {}
+    for it in index.items:
+        wanted.setdefault(targets[it.id].id, []).extend(it.files)
+    here: set[str] = set()
+    for item_id, attachments in have.items():
+        here |= _already_here(wanted[item_id], attachments)
 
     uploads: list[ArchiveUpload] = []
     skipped = 0
     for it in index.items:
         item_id = targets[it.id].id
         for f in it.files:
-            if (f.sha256 and f.sha256 in have_sha.get(item_id, ())) or (
-                f.filename in have_name.get(item_id, ())
-            ):
+            if f.path in here:
                 skipped += 1
                 continue
             uploads.append(

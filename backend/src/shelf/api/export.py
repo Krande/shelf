@@ -423,6 +423,12 @@ def _safe_zip_name(name: str, fallback: str) -> str:
     return cleaned[:150] or fallback
 
 
+def _one_line(name: str) -> str:
+    """A name for one line of a text file: line breaks and other control
+    characters become a space, so a name can't pass for a second entry."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", name).strip()
+
+
 def _dedupe_name(name: str, used: set[str]) -> str:
     """Return ``name`` if unused, else append ``" (2)"``, ``" (3)"`` …
     before the extension so two documents with the same PDF filename
@@ -583,6 +589,9 @@ class _ZipFile:
 class _ZipPlan:
     items: list[Item]
     files: list[_ZipFile]
+    # (document title, filename) of the uploaded files that are neither
+    # PDFs nor rendered to one, which the archive doesn't carry.
+    left_out: list[tuple[str, str]]
     # Everything but the files, which are added as they're written.
     index: ArchiveIndex
 
@@ -664,6 +673,8 @@ async def _plan_pdf_zip(
     item_ids = [i.id for i in ordered]
 
     atts_by_item: dict[uuid.UUID, list[Attachment]] = {}
+    left_out: list[tuple[str, str]] = []
+    titles = {it.id: item_label(it) for it in ordered}
     tags_by_item: dict[uuid.UUID, list[str]] = {}
     tags: dict[str, ArchiveTag] = {}
     for batch in batched(item_ids, _IN_BATCH):
@@ -676,6 +687,9 @@ async def _plan_pdf_zip(
         ).scalars():
             if _is_document(att):
                 atts_by_item.setdefault(att.item_id, []).append(att)
+            elif att.uploaded_at is not None:
+                # A row still pending has no file to leave out.
+                left_out.append((titles[att.item_id], att.filename))
         for item_id, name, color in (
             await db.execute(
                 select(ItemTag.item_id, Tag.name, Tag.color)
@@ -820,6 +834,7 @@ async def _plan_pdf_zip(
             for it in ordered
             for att in atts_by_item.get(it.id, [])
         ],
+        left_out=left_out,
         index=index,
     )
 
@@ -847,7 +862,8 @@ async def _stream_pdf_zip(plan: _ZipPlan) -> AsyncIterator[bytes]:
     the pace the client downloads at.
 
     A PDF that can't be opened is left out, listed in the index's
-    ``missing`` and in _MISSING_FILES.txt. One that fails partway
+    ``missing`` and in _MISSING_FILES.txt. Files of types the archive
+    doesn't carry are named in _LEFT_OUT_FILES.txt. One that fails partway
     through (after its resumes are used up) can't be taken back out of
     bytes already sent, so the stream is aborted and the browser reports
     the download as failed rather than saving a corrupt archive.
@@ -920,8 +936,21 @@ async def _stream_pdf_zip(plan: _ZipPlan) -> AsyncIterator[bytes]:
             (
                 "These PDFs could not be fetched from storage and were "
                 "left out of this archive:\n\n"
-                + "\n".join(sorted(missing))
+                + "\n".join(sorted(_one_line(name) for name in missing))
                 + "\n"
+            ).encode(),
+        )
+    if plan.left_out:
+        lines = sorted(
+            f"{_one_line(title)}: {_one_line(filename)}"
+            for title, filename in plan.left_out
+        )
+        yield zs.add_bytes(
+            "_LEFT_OUT_FILES.txt",
+            (
+                "These files are neither PDFs nor of a type Shelf converts "
+                "to PDF, and were left out of this archive "
+                "(document: file):\n\n" + "\n".join(lines) + "\n"
             ).encode(),
         )
     # Last, so it describes what actually made it in.
@@ -950,6 +979,8 @@ _WHOLE_SPACE_QUERY = Query(
 class PdfZipSummary(BaseModel):
     items: int
     files: int
+    # Uploaded files of other types, which the archive leaves out.
+    left_out: int
 
 
 @router.get("/api/spaces/{slug}/attachments-zip/summary")
@@ -974,7 +1005,11 @@ async def summarize_attachments_zip(
     plan = await _plan_pdf_zip(
         db, space, item, collection, whole_space, user=user
     )
-    return PdfZipSummary(items=len(plan.items), files=len(plan.files))
+    return PdfZipSummary(
+        items=len(plan.items),
+        files=len(plan.files),
+        left_out=len(plan.left_out),
+    )
 
 
 @router.get("/api/spaces/{slug}/attachments-zip")
@@ -1010,8 +1045,9 @@ async def download_attachments_zip(
     revision links, are added on request.
 
     Streamed: the first bytes go out as soon as the first PDF is opened,
-    and nothing is held beyond the chunk in flight. Non-PDF attachments
-    are skipped; a missing blob is logged and listed in
+    and nothing is held beyond the chunk in flight. Files that are
+    neither PDFs nor rendered to one are left out and listed in
+    _LEFT_OUT_FILES.txt; a missing blob is logged and listed in
     _MISSING_FILES.txt rather than failing the whole download. 404 if
     none of the selected items has a PDF."""
     space = await _resolve_space(db, user, slug)
@@ -1026,10 +1062,14 @@ async def download_attachments_zip(
     if not plan.items:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No matching items")
     if not plan.files:
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND,
-            "No PDF attachments in the selected items",
-        )
+        detail = "No PDF attachments in the selected items"
+        if others := len(plan.left_out):
+            detail += (
+                "; 1 file of another type"
+                if others == 1
+                else f"; {others} files of other types"
+            )
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail)
 
     # Recorded before streaming: the handler returns once the response
     # starts, and what was asked for is what the log is about. A PDF
