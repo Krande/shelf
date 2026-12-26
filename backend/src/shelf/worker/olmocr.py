@@ -49,10 +49,11 @@ PROGRESS_DB_INTERVAL = 2.0
 ERROR_TAIL_BYTES = 2000
 
 # Per-attachment runner logs survive on disk for post-mortem. Successful
-# and cancelled runs are cleaned up; failed-run logs are kept so the
-# operator can `cat` them after the worker has moved on. /tmp is fine —
-# the volume is small (a few hundred KB per run, mostly tqdm overwrites)
-# and we don't need cross-restart persistence.
+# and cancelled runs are cleaned up; the logs of runs that failed, or in
+# which some pages did, are kept so the operator can `cat` them after the
+# worker has moved on. /tmp is fine — the volume is small (a few hundred
+# KB per run, mostly tqdm overwrites) and we don't need cross-restart
+# persistence.
 _RUNNER_LOG_DIR = Path(
     os.environ.get("SHELF_OLMOCR_LOG_DIR", "/tmp/shelf-olmocr")
 )
@@ -61,6 +62,10 @@ _RUNNER_LOG_DIR = Path(
 # match this format on stderr (it does; see olmocr_runner.process_pdf).
 _PAGE_LINE_RE = re.compile(r"^\s+(\d+)\s+\S")
 _TOTAL_LINE_RE = re.compile(r"^Parsing\s+(\d+)\s+pages\s")
+# The runner's closing line when some pages failed but others didn't.
+_FAILED_PAGES_RE = re.compile(
+    r"^olmocr_runner: (\d+ of \d+ pages failed: .+)$"
+)
 
 _RUNNING_PROCS: dict[uuid.UUID, asyncio.subprocess.Process] = {}
 
@@ -218,6 +223,7 @@ async def _run_olmocr_async(
             progress_task = asyncio.create_task(
                 _read_stderr_with_progress(aid, proc, logf)
             )
+            failed_pages: str | None = None
             try:
                 rc = await proc.wait()
             finally:
@@ -225,7 +231,7 @@ async def _run_olmocr_async(
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await cancel_task
                 with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await progress_task
+                    failed_pages = await progress_task
                 _RUNNING_PROCS.pop(aid, None)
 
         if rc is not None and rc < 0:
@@ -238,7 +244,15 @@ async def _run_olmocr_async(
                 f"...{tail}"
             )
 
-        log_path.unlink(missing_ok=True)
+        if failed_pages is not None:
+            log.warning(
+                "ocr-gpu result for %s is incomplete: %s (full log: %s)",
+                aid,
+                failed_pages,
+                log_path,
+            )
+        else:
+            log_path.unlink(missing_ok=True)
         return await asyncio.to_thread(_read_file_sync, out_path)
     finally:
         for p in (inp_path, out_path):
@@ -307,12 +321,14 @@ async def _cancel_poll(aid: uuid.UUID) -> None:
 
 async def _read_stderr_with_progress(
     aid: uuid.UUID, proc: asyncio.subprocess.Process, logf: IO[bytes]
-) -> None:
+) -> str | None:
     """Tee the runner's stderr to `logf` and parse it for progress.
     `logf` is opened with buffering=0 so each write hits disk; that
-    way a hard kill still leaves us with the partial transcript."""
+    way a hard kill still leaves us with the partial transcript.
+    Returns the runner's count and list of failed pages, if it gave one."""
+    failed_pages: str | None = None
     if proc.stderr is None:
-        return
+        return failed_pages
     pages_seen = 0
     total: int | None = None
     last_db_write = 0.0
@@ -331,6 +347,11 @@ async def _read_stderr_with_progress(
                 last_db_write = time.monotonic()
                 continue
 
+            fm = _FAILED_PAGES_RE.match(line)
+            if fm:
+                failed_pages = fm.group(1)
+                continue
+
             pm = _PAGE_LINE_RE.match(line)
             if pm:
                 page_num = int(pm.group(1))
@@ -344,6 +365,7 @@ async def _read_stderr_with_progress(
             await _write_progress(aid, pages_seen, total)
     except Exception:
         log.exception("progress reader for %s failed", aid)
+    return failed_pages
 
 
 async def _write_progress(
