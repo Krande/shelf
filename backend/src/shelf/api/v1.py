@@ -5,6 +5,10 @@ This is the curl-friendly side of Shelf: every endpoint takes
 plus its optional `allowed_space_ids` / `allowed_collection_ids`. The
 cookie-authenticated /api/* surface used by the SPA stays as-is.
 
+Nothing outside those allow-lists may be returned, named, created,
+changed or deleted, on any route. `tests/test_token_limits.py` holds
+every route to that and fails for a new one until it has a case there.
+
 A token acts as the user who minted it and reaches the same spaces they
 do — owned, shared, and inherited — so an importer can read a subscribed
 Standards space without anyone re-sharing anything to it.
@@ -57,6 +61,7 @@ from .attachments import reload_attachment, resolve_version, stored_size_or_erro
 from .items import _SNIPPET_PAD, ScopeQuery, SearchScope, _escape_ilike, _parse_search
 from .standards import (
     LinkRevisionRequest,
+    RevisionsResponse,
     item_revisions,
     revision_snapshot,
     upsert_revision,
@@ -111,26 +116,45 @@ async def _resolve_owned_item(
     item = await db.get(Item, item_id)
     if item is None or item.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Item not found")
-    space = await db.get(Space, item.space_id)
-    await require_space_role(
-        db, space, auth.user.id, minimum, label="Item not found"
-    )
-    _enforce_space_scope(auth, item.space_id)
+    await _authorize_item(db, auth, item, minimum, label="Item not found")
     return item
 
 
-def _enforce_space_scope(auth: TokenAuth, space_id: uuid.UUID) -> None:
-    """404 if the token carries a space allow-list this space isn't on.
+async def _authorize_item(
+    db: AsyncSession, auth: TokenAuth, item: Item, minimum: str, *, label: str
+) -> None:
+    """The token's limits first, then whether the user's role is enough.
+
+    In that order because "you need the editor role on this space" names
+    the space, which only a token that covers the item may be told.
+    """
+    space = await _visible_space(db, auth, item.space_id, label=label)
+    await _enforce_collection_scope(db, auth, item)
+    await require_space_role(db, space, auth.user.id, minimum, label=label)
+
+
+async def _visible_space(
+    db: AsyncSession, auth: TokenAuth, space_id: uuid.UUID, *, label: str
+) -> Space:
+    """The space, if the user can read it and it is on the token's space
+    allow-list; otherwise a 404 saying `label`.
 
     404 rather than 403, matching how a space with no role is treated
     everywhere else: as far as this token is concerned the space does
     not exist, and saying "it exists but you're not scoped to it" tells
     the holder of a deliberately-narrowed token something the narrowing
-    was meant to withhold.
+    was meant to withhold. `label` is what the caller says for an id
+    that doesn't exist, so the wording doesn't give it away either.
     """
     allowed = auth.token.allowed_space_ids
     if allowed is not None and str(space_id) not in allowed:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, label)
+    space = await db.get(Space, space_id)
+    await require_space_role(
+        db, space, auth.user.id, SPACE_ROLE_VIEWER, label=label
+    )
+    assert space is not None  # require_space_role raises when it isn't
+    return space
 
 
 async def _token_space_ids(
@@ -144,6 +168,9 @@ async def _token_space_ids(
     unshared, or whose subscription was dropped, loses it on the next
     request rather than keeping a grant the user no longer has.
 
+    A collection allow-list narrows this too: a space holding none of the
+    token's collections has nothing in it for the token.
+
     `writable=True` excludes viewer memberships and inherited spaces
     both, since neither can be written to.
     """
@@ -156,10 +183,13 @@ async def _token_space_ids(
         await db.execute(select(Space.id).where(Space.id.in_(base)))
     ).scalars().all()
 
-    allowed = auth.token.allowed_space_ids
-    if allowed is None:
-        return list(reachable)
-    permitted = {uuid.UUID(s) for s in allowed}
+    permitted = set(reachable)
+    if auth.token.allowed_space_ids is not None:
+        permitted &= {uuid.UUID(s) for s in auth.token.allowed_space_ids}
+    collections = await _effective_allowed_collection_ids(db, auth.token)
+    if collections is not None:
+        holding = select(Collection.space_id).where(Collection.id.in_(collections))
+        permitted &= set((await db.execute(holding)).scalars().all())
     return [sid for sid in reachable if sid in permitted]
 
 
@@ -243,16 +273,20 @@ async def _enforce_collection_scope(
 
 
 async def _hydrate_collection_ids(
-    db: AsyncSession, items: list[Item]
+    db: AsyncSession, auth: TokenAuth, items: list[Item]
 ) -> list[dict[str, object]]:
+    """Items as ItemSummary rows, with collection_ids filtered to what
+    the token may see."""
     if not items:
         return []
     ids = [it.id for it in items]
-    rows = await db.execute(
-        select(ItemCollection.item_id, ItemCollection.collection_id).where(
-            ItemCollection.item_id.in_(ids)
-        )
+    stmt = select(ItemCollection.item_id, ItemCollection.collection_id).where(
+        ItemCollection.item_id.in_(ids)
     )
+    allowed = await _effective_allowed_collection_ids(db, auth.token)
+    if allowed is not None:
+        stmt = stmt.where(ItemCollection.collection_id.in_(allowed))
+    rows = await db.execute(stmt)
     by_item: dict[uuid.UUID, list[uuid.UUID]] = {iid: [] for iid in ids}
     for item_id, coll_id in rows.all():
         by_item[item_id].append(coll_id)
@@ -292,7 +326,6 @@ async def _resolve_or_create_item(
 
     if item_id is not None:
         item = await _resolve_owned_item(db, auth, item_id, SPACE_ROLE_EDITOR)
-        await _enforce_collection_scope(db, auth, item)
         return item, None
 
     writable = await _token_space_ids(db, auth, writable=True)
@@ -397,6 +430,9 @@ class CollectionSummary(BaseModel):
     `path` is the slash-joined chain of ancestor names (root → leaf),
     so a token client can resolve a collection by its human-readable
     location ("FEM / Code Aster") without walking parent_id itself.
+
+    An ancestor outside the token's collection allow-list is left out:
+    `path` starts below it, and `parent_id` is null when it is the parent.
     """
 
     model_config = ConfigDict(from_attributes=True)
@@ -415,8 +451,8 @@ class CollectionCreatePayload(BaseModel):
 
     Pass `parent_id` to nest under an existing collection (the space is
     inherited from the parent). To create a root collection, pass
-    `space_slug` — or omit both and the user's first-created space is
-    used, mirroring /upload's space resolution.
+    `space_slug` — or omit both and the oldest space the token can write
+    to is used, mirroring /upload's space resolution.
     """
 
     name: str
@@ -483,7 +519,9 @@ async def list_collections(
         {
             "id": c.id,
             "space_id": c.space_id,
-            "parent_id": c.parent_id,
+            "parent_id": (
+                c.parent_id if allowed is None or c.parent_id in allowed else None
+            ),
             "name": c.name,
             "description": c.description,
             "position": c.position,
@@ -505,40 +543,40 @@ async def create_collection(
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> dict[str, object]:
     """Create a collection nested under `parent_id` (preferred) or at
-    the root of `space_slug` (or the user's first space).
+    the root of `space_slug` (or the oldest space the token can write to).
 
     Token scope: when `allowed_collection_ids` is set, the parent must
-    fall within the allowed tree — otherwise the new collection would
-    be invisible to the token that just minted it. Root creation is
-    refused for scoped tokens for the same reason."""
+    fall within the allowed tree and the token must include descendants —
+    otherwise the new collection would be invisible to the token that
+    just minted it. Root creation is refused for scoped tokens for the
+    same reason."""
     name = payload.name.strip()
     if not name:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Name required")
 
+    allowed = await _effective_allowed_collection_ids(db, auth.token)
     if payload.parent_id is not None:
         parent = await db.get(Collection, payload.parent_id)
         if parent is None:
             raise HTTPException(
                 status.HTTP_404_NOT_FOUND, "Parent collection not found"
             )
-        space = await db.get(Space, parent.space_id)
-        _enforce_space_scope(auth, parent.space_id)
-        await require_space_role(
-            db,
-            space,
-            auth.user.id,
-            SPACE_ROLE_EDITOR,
-            label="Parent collection not found",
+        parent_space = await _visible_space(
+            db, auth, parent.space_id, label="Parent collection not found"
         )
-        assert space is not None  # require_space_role raises when it isn't
-        allowed = await _effective_allowed_collection_ids(db, auth.token)
         if allowed is not None and parent.id not in allowed:
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN,
                 "Token cannot nest a collection under that parent",
             )
+        if allowed is not None and not auth.token.include_descendants:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "Token doesn't cover subcollections, so it cannot create one",
+            )
+        await require_space_role(db, parent_space, auth.user.id, SPACE_ROLE_EDITOR)
         parent_id = parent.id
-        space_id = space.id
+        space_id = parent_space.id
     else:
         if auth.token.allowed_collection_ids:
             raise HTTPException(
@@ -546,12 +584,13 @@ async def create_collection(
                 "Token is collection-scoped; pass parent_id (root creation "
                 "would be outside the token's allow-list)",
             )
+        writable = await _token_space_ids(db, auth, writable=True)
         if payload.space_slug is not None:
             space = (
                 await db.execute(
                     select(Space).where(
                         Space.slug == payload.space_slug,
-                        Space.id.in_(writable_space_ids(auth.user.id)),
+                        Space.id.in_(writable),
                     )
                 )
             ).scalar_one_or_none()
@@ -563,7 +602,7 @@ async def create_collection(
             space = (
                 await db.execute(
                     select(Space)
-                    .where(Space.id.in_(writable_space_ids(auth.user.id)))
+                    .where(Space.id.in_(writable))
                     .order_by(Space.created_at)
                 )
             ).scalars().first()
@@ -618,7 +657,7 @@ async def create_collection(
     cursor_parent_id = coll.parent_id
     while cursor_parent_id is not None:
         ancestor = await db.get(Collection, cursor_parent_id)
-        if ancestor is None:
+        if ancestor is None or (allowed is not None and ancestor.id not in allowed):
             break
         chain.append(ancestor.name)
         cursor_parent_id = ancestor.parent_id
@@ -647,20 +686,22 @@ async def delete_collection(
 ) -> None:
     """ON DELETE CASCADE drops child collections and item_collections
     rows; items themselves stay put. Mirrors the cookie-auth delete and
-    re-packs sibling positions so the rail stays dense."""
+    re-packs sibling positions so the rail stays dense.
+
+    Token scope: when `allowed_collection_ids` is set, it must cover the
+    collection and everything nested below it, since all of that goes."""
     coll = await db.get(Collection, collection_id)
     if coll is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Collection not found")
-    space = await db.get(Space, coll.space_id)
-    await require_space_role(
-        db, space, auth.user.id, SPACE_ROLE_EDITOR, label="Collection not found"
+    space = await _visible_space(
+        db, auth, coll.space_id, label="Collection not found"
     )
-    _enforce_space_scope(auth, coll.space_id)
     allowed = await _effective_allowed_collection_ids(db, auth.token)
-    if allowed is not None and coll.id not in allowed:
+    if allowed is not None and not await _collection_subtree(db, coll.id) <= allowed:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Token cannot delete that collection"
         )
+    await require_space_role(db, space, auth.user.id, SPACE_ROLE_EDITOR)
 
     space_id = coll.space_id
     parent_id = coll.parent_id
@@ -715,9 +756,9 @@ async def set_item_collections(
     target collections must live in the same space as the item, and —
     when the token is collection-scoped — fall within the allow-list
     (with descendants) so the token can't fling items into folders it
-    can't see."""
+    can't see. Memberships such a token can't see are left as they are,
+    and aren't in the answer."""
     item = await _resolve_owned_item(db, auth, item_id, SPACE_ROLE_EDITOR)
-    await _enforce_collection_scope(db, auth, item)
 
     requested = set(payload.collection_ids)
     allowed = await _effective_allowed_collection_ids(db, auth.token)
@@ -734,18 +775,15 @@ async def set_item_collections(
                 f"Token cannot file items in collection {cid}",
             )
 
+    replaced = [ItemCollection.item_id == item_id]
+    if allowed is not None:
+        replaced.append(ItemCollection.collection_id.in_(allowed))
     current = set(
         (
-            await db.execute(
-                select(ItemCollection.collection_id).where(
-                    ItemCollection.item_id == item_id
-                )
-            )
+            await db.execute(select(ItemCollection.collection_id).where(*replaced))
         ).scalars().all()
     )
-    await db.execute(
-        delete(ItemCollection).where(ItemCollection.item_id == item_id)
-    )
+    await db.execute(delete(ItemCollection).where(*replaced))
     for cid in requested:
         db.add(ItemCollection(item_id=item_id, collection_id=cid))
     if requested != current:
@@ -864,7 +902,7 @@ async def upload(
     await db.refresh(att)
     if created_item is not None:
         await db.refresh(created_item)
-        item_payload = (await _hydrate_collection_ids(db, [created_item]))[0]
+        item_payload = (await _hydrate_collection_ids(db, auth, [created_item]))[0]
         return UploadResponse(
             attachment=AttachmentSummary.model_validate(att),
             item=ItemSummary.model_validate(item_payload),
@@ -961,7 +999,7 @@ async def uploads_register(
 
     if created_item is not None:
         await db.refresh(created_item)
-        item_payload = (await _hydrate_collection_ids(db, [created_item]))[0]
+        item_payload = (await _hydrate_collection_ids(db, auth, [created_item]))[0]
         return UploadRegisterResponse(
             attachment=AttachmentSummary.model_validate(att),
             item=ItemSummary.model_validate(item_payload),
@@ -1008,12 +1046,9 @@ async def uploads_complete(
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "Attachment not found"
         )
-    space = await db.get(Space, item.space_id)
-    await require_space_role(
-        db, space, auth.user.id, SPACE_ROLE_EDITOR, label="Attachment not found"
+    await _authorize_item(
+        db, auth, item, SPACE_ROLE_EDITOR, label="Attachment not found"
     )
-    _enforce_space_scope(auth, item.space_id)
-    await _enforce_collection_scope(db, auth, item)
 
     if att.uploaded_at is None:
         size = await stored_size_or_error(att)
@@ -1121,7 +1156,8 @@ async def create_item(
     Lands in `space_slug` when given, otherwise the oldest writable
     space — the same rule the upload path uses, so a token that always
     means one space can be given a space allow-list of one and then
-    never name it again.
+    never name it again. A collection-scoped token has to name at least
+    one of its collections, or it couldn't read what it just created.
     """
     writable = await _token_space_ids(db, auth, writable=True)
     if payload.space_slug is not None:
@@ -1160,6 +1196,11 @@ async def create_item(
 
     if payload.collection_id:
         await _link_collections(db, auth, item, payload.collection_id)
+    elif auth.token.allowed_collection_ids:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Token is collection-scoped; pass at least one collection_id",
+        )
 
     _audit_item_create(db, auth, item)
     await db.commit()
@@ -1180,7 +1221,6 @@ async def update_item(
 ) -> dict[str, object]:
     """Update an item this token can write to."""
     item = await _resolve_owned_item(db, auth, item_id, SPACE_ROLE_EDITOR)
-    await _enforce_collection_scope(db, auth, item)
     old_type = item.item_type
     old_data = dict(item.data) if isinstance(item.data, dict) else {}
 
@@ -1241,7 +1281,6 @@ async def get_item(
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> dict[str, object]:
     item = await _resolve_owned_item(db, auth, item_id)
-    await _enforce_collection_scope(db, auth, item)
     return await _item_summary(db, auth, item)
 
 
@@ -1290,7 +1329,6 @@ async def set_item_revision(
     single revision history without having to look anything up first.
     """
     item = await _resolve_owned_item(db, auth, item_id, SPACE_ROLE_EDITOR)
-    await _enforce_collection_scope(db, auth, item)
     before = await revision_snapshot(db, item.id)
     family = await upsert_revision(db, item, payload)
     if before is None or await revision_snapshot(db, item.id) != before:
@@ -1334,7 +1372,8 @@ async def list_spaces(
     to answer it: the collection listing is empty on an instance that
     uses no collections, which made "what can I reach" look like
     "nothing". `writable` reflects the same rule uploads use, so a token
-    can be checked without trial and error.
+    can be checked without trial and error. A collection-scoped token is
+    told only about the spaces its collections are in.
     """
     readable = await _token_space_ids(db, auth, writable=False)
     writable = set(await _token_space_ids(db, auth, writable=True))
@@ -1358,22 +1397,45 @@ async def list_spaces(
 
 @router.get(
     "/items/{item_id}/revisions",
+    response_model=RevisionsResponse,
     summary="Every edition of this item's standard",
 )
 async def item_revisions_v1(
     item_id: uuid.UUID,
     auth: Annotated[TokenAuth, Depends(require_scope("search"))],
     db: Annotated[AsyncSession, Depends(get_session)],
-) -> Any:
+) -> RevisionsResponse:
     """The token-facing twin of the SPA's revision list.
 
     Needed for capturing a document profile: reading back what an item is
     an edition of is half of the round trip, and the cookie route 401s a
-    bearer token. Delegates to the same handler so the two can't drift.
+    bearer token. Delegates to the same handler so the two can't drift,
+    then leaves out the editions this token can't read. "Latest" is the
+    newest of the ones left, and `is_latest_known` is false when a newer
+    one was left out.
     """
-    item = await _resolve_owned_item(db, auth, item_id)
-    await _enforce_collection_scope(db, auth, item)
-    return await item_revisions(item_id, auth.user, db, space=None)
+    await _resolve_owned_item(db, auth, item_id)
+    found = await item_revisions(item_id, auth.user, db, space=None)
+
+    readable = select(Item.id).where(
+        Item.id.in_([uuid.UUID(r.item_id) for r in found.revisions]),
+        Item.space_id.in_(await _token_space_ids(db, auth, writable=False)),
+    )
+    allowed = await _effective_allowed_collection_ids(db, auth.token)
+    if allowed is not None:
+        readable = readable.where(_filed_in(allowed))
+    ids = {str(i) for i in (await db.execute(readable)).scalars().all()}
+
+    hidden_latest = any(r.is_latest and r.item_id not in ids for r in found.revisions)
+    found.revisions = [r for r in found.revisions if r.item_id in ids]
+    if hidden_latest:
+        found.is_latest_known = False
+        # Newest first already, so the first that qualifies takes its place.
+        for r in found.revisions:
+            if r.issued_on is not None and not r.superseded:
+                r.is_latest = True
+                break
+    return found
 
 
 @router.get(
@@ -1405,7 +1467,11 @@ async def resolve_attachment(
         db, await _token_space_ids(db, auth, writable=False), space
     )
     found = await resolve.attachments_by_sha256(
-        db, reachable, sha256, completed_only=False
+        db,
+        reachable,
+        sha256,
+        completed_only=False,
+        collections=await _effective_allowed_collection_ids(db, auth.token),
     )
     return resolve.AttachmentResolveResponse(attachments=found)
 
@@ -1441,11 +1507,19 @@ async def resolve_standard(
     Matching is case-insensitive on body and designation, the same as
     when a revision is filed. Returns an empty `items` list rather than
     404 so a caller can tell "no such edition here" from "no such route".
+    An edition outside the token's allow-lists counts as not here.
     """
     reachable = await resolve.narrow_to_space(
         db, await _token_space_ids(db, auth, writable=False), space
     )
-    rows = await resolve.edition_items(db, reachable, body, designation, label)
+    rows = await resolve.edition_items(
+        db,
+        reachable,
+        body,
+        designation,
+        label,
+        collections=await _effective_allowed_collection_ids(db, auth.token),
+    )
     return {
         "items": [
             {"item_id": item_id, "space_id": space_id, "label": row_label}
@@ -1721,7 +1795,7 @@ async def search(
     stmt = stmt.limit(limit).offset(offset)
 
     rows = (await db.execute(stmt)).scalars().unique().all()
-    results = await _hydrate_collection_ids(db, list(rows))
+    results = await _hydrate_collection_ids(db, auth, list(rows))
 
     wants_body = scope is None or SearchScope.fulltext.value in scope
     if hits and q and q.strip() and wants_body:
@@ -1753,7 +1827,6 @@ async def item_page_hits(
     match.
     """
     item = await _resolve_owned_item(db, auth, item_id)
-    await _enforce_collection_scope(db, auth, item)
     cleaned = q.strip()
     if not cleaned:
         return []
@@ -1786,7 +1859,6 @@ async def list_item_attachments(
     bytes still require the ``download`` scope.
     """
     item = await _resolve_owned_item(db, auth, item_id)
-    await _enforce_collection_scope(db, auth, item)
     rows = (
         await db.execute(
             select(Attachment)
@@ -1811,13 +1883,9 @@ async def _resolve_readable_attachment(
     item = await db.get(Item, att.item_id)
     if item is None or item.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Attachment not found")
-    space = await db.get(Space, item.space_id)
-    await require_space_role(
-        db, space, auth.user.id, SPACE_ROLE_VIEWER, label="Attachment not found"
+    await _authorize_item(
+        db, auth, item, SPACE_ROLE_VIEWER, label="Attachment not found"
     )
-    _enforce_space_scope(auth, item.space_id)
-
-    await _enforce_collection_scope(db, auth, item)
     return att
 
 

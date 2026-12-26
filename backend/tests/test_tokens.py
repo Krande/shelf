@@ -961,6 +961,7 @@ async def test_v1_create_collection_scoped_token_must_pass_parent(
         client,
         scopes=["upload"],
         allowed_collection_ids=[aster["id"]],
+        include_descendants=True,
     )
 
     client.cookies.clear()
