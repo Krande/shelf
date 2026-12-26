@@ -15,7 +15,10 @@ What comes across, and why:
 
     metadata      yes — it's the item
     attachments   yes, bytes and extracted text, so the copy is
-                  searchable immediately rather than after a worker pass
+                  searchable immediately rather than after a worker pass.
+                  Finished renderings (converted, OCR'd, outlined) come
+                  too; work still under way at the source is queued again
+                  for the copy
     tags          yes, matched by name into the target space's own tag
                   table, since tags are space-scoped
     collections   no — folders are the target space's own structure, and
@@ -32,12 +35,13 @@ people who wrote them, under the visibility they chose (see
 not even be in is not a copy, it's a disclosure.
 """
 
+import logging
 import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth.deps import get_current_user
@@ -49,8 +53,11 @@ from ..auth.spaces import (
 from ..db import get_session
 from ..models import (
     Attachment,
+    AttachmentDerivation,
     AttachmentPage,
+    AttachmentProcessing,
     Collection,
+    ExtractionStatus,
     Item,
     ItemCollection,
     ItemTag,
@@ -59,8 +66,10 @@ from ..models import (
     Tag,
     User,
 )
-from ..services import storage
+from ..services import conversion, extraction, queue, storage
 from ..services.audit import AuditAction, item_label, record
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(tags=["items"])
 
@@ -153,8 +162,9 @@ async def copy_item(
     linked = await _copy_standard_link(db, source_id=source.id, copy_id=copy.id)
 
     copied = 0
+    jobs: list[queue.Job] = []
     if payload.include_attachments:
-        copied = await _copy_attachments(
+        copied, jobs = await _copy_attachments(
             db, source_id=source.id, copy=copy, target_space_id=target.id, user=user
         )
 
@@ -176,6 +186,7 @@ async def copy_item(
         },
     )
     await db.commit()
+    await queue.dispatch(jobs)
     return CopyItemResponse(
         item_id=str(copy.id),
         space_id=str(target.id),
@@ -291,8 +302,12 @@ async def _copy_attachments(
     copy: Item,
     target_space_id: uuid.UUID,
     user: User,
-) -> int:
-    """Duplicate each attachment row and its object in the bucket.
+) -> tuple[int, list[queue.Job]]:
+    """Duplicate each attachment row and its objects in the bucket.
+
+    Returns how many files were copied, and the jobs that bring the
+    copies to where their sources are heading. The caller dispatches
+    those after its commit: a worker can't see the new rows before.
 
     The bytes are copied server-side (S3 CopyObject and its equivalents)
     rather than pulled through this process, so a large PDF costs a
@@ -316,6 +331,7 @@ async def _copy_attachments(
     ).scalars().all()
 
     copied = 0
+    jobs: list[queue.Job] = []
     for att in attachments:
         new_att = Attachment(
             id=uuid.uuid4(),
@@ -344,14 +360,10 @@ async def _copy_attachments(
         db.add(new_att)
 
         if att.uploaded_at is not None:
-            try:
-                await storage.copy_object(att.storage_key, new_att.storage_key)
-            except Exception as e:
-                await db.rollback()
-                raise HTTPException(
-                    status.HTTP_502_BAD_GATEWAY,
-                    f"Could not copy {att.filename!r} in the object store: {e}",
-                ) from e
+            await _copy_blob(
+                db, att.filename, att.storage_key, new_att.storage_key
+            )
+            jobs += await _copy_processing(db, att, new_att)
             copied += 1
 
         # Page text, so ?scope=fulltext and the reader's per-page snippets
@@ -373,4 +385,156 @@ async def _copy_attachments(
                 )
             )
 
-    return copied
+    return copied, jobs
+
+
+async def _copy_blob(
+    db: AsyncSession, filename: str, src_key: str, dst_key: str
+) -> None:
+    """Copy one object; a failure drops the whole copy and answers 502."""
+    try:
+        await storage.copy_object(src_key, dst_key)
+    except Exception as e:
+        await db.rollback()
+        raise _copy_failed(filename, e) from e
+
+
+def _copy_failed(filename: str, e: Exception) -> HTTPException:
+    return HTTPException(
+        status.HTTP_502_BAD_GATEWAY,
+        f"Could not copy {filename!r} in the object store: {e}",
+    )
+
+
+async def _copy_original(
+    db: AsyncSession, att: Attachment, new_att: Attachment
+) -> bool:
+    """Copy the preserved original; False when storage doesn't have it.
+
+    It is only there to restore from, so losing it doesn't stop the copy.
+    Any other storage error does, as in ``_copy_blob``.
+    """
+    filename, key = att.filename, storage.original_key(att.storage_key)
+    try:
+        size = await storage.stored_size(key)
+    except storage.StorageUnavailableError as e:
+        await db.rollback()
+        raise _copy_failed(filename, e) from e
+    if size is None:
+        log.warning(
+            "copying attachment %s without its original: %s is missing", att.id, key
+        )
+        return False
+    await _copy_blob(db, filename, key, storage.original_key(new_att.storage_key))
+    return True
+
+
+# Belongs to the source row or to a job running for it.
+_PROCESSING_NOT_COPIED = frozenset(
+    {"attachment_id", "created_at", "updated_at", "progress_done", "progress_total"}
+)
+_IN_FLIGHT = ("queued", "running")
+
+
+async def _copy_processing(
+    db: AsyncSession, att: Attachment, new_att: Attachment
+) -> list[queue.Job]:
+    """Bring what the workers made of ``att`` over to ``new_att``.
+
+    Renderings are copied, rows and objects, rather than made again: that
+    is one server-side copy each, where a new OCR run can take minutes per
+    file. Returns the jobs for what the source is still waiting for.
+    """
+    # Before the renderings: a worker stores its rendering first and the
+    # finished status after, so a status read as finished has its rendering.
+    proc = await db.get(AttachmentProcessing, att.id, populate_existing=True)
+    renderings = (
+        await db.execute(
+            select(AttachmentDerivation)
+            .where(AttachmentDerivation.attachment_id == att.id)
+            .order_by(AttachmentDerivation.created_at)
+        )
+    ).scalars().all()
+    kinds = {r.kind for r in renderings}
+    has_pdf = (
+        conversion.is_pdf(att.content_type, att.filename)
+        or conversion.CONVERT_KIND in kinds
+    )
+    if not has_pdf and conversion.is_convertible(att) and (
+        proc is None or proc.convert_status != "failed"
+    ):
+        # Not rendered yet: starts from the top, like a new upload.
+        return await extraction.mark_for_processing(db, new_att)
+
+    new_keys = {att.storage_key: new_att.storage_key}
+    for r in renderings:
+        key = storage.derived_key(new_att.storage_key, r.kind)
+        await _copy_blob(db, att.filename, r.storage_key, key)
+        new_keys[r.storage_key] = key
+        db.add(
+            AttachmentDerivation(
+                attachment_id=new_att.id,
+                kind=r.kind,
+                storage_key=key,
+                parent_storage_key=new_keys.get(
+                    r.parent_storage_key, new_att.storage_key
+                ),
+                engine=r.engine,
+                # The newest of a kind is the one shown, so the order counts.
+                created_at=r.created_at,
+            )
+        )
+    has_original = (
+        proc is not None
+        and proc.original_preserved_at is not None
+        and await _copy_original(db, att, new_att)
+    )
+
+    # Unset columns are left out: an explicit None in a JSONB column is
+    # stored as JSON null, not as NULL.
+    state = {
+        c.key: value
+        for c in inspect(AttachmentProcessing).column_attrs
+        if proc is not None
+        and c.key not in _PROCESSING_NOT_COPIED
+        and (value := getattr(proc, c.key)) is not None
+    }
+    if not has_original:
+        state.pop("original_preserved_at", None)
+    jobs: list[queue.Job] = []
+
+    # After OCR the text is read again without the row turning pending, so
+    # an OCR result newer than the text means that is still to come.
+    ocr_made = max((r.created_at for r in renderings if r.kind == "ocr"), default=None)
+    unread_ocr = ocr_made is not None and (
+        att.extracted_at is None or att.extracted_at < ocr_made
+    )
+    unread = att.extraction_status in (None, ExtractionStatus.pending.value)
+    extracting = has_pdf and (unread or unread_ocr)
+    if extracting:
+        if unread:
+            new_att.extraction_status = ExtractionStatus.pending.value
+        jobs.append(queue.Job("extract", new_att.id))
+
+    # A repeat run at the source isn't repeated here where an earlier
+    # result was copied.
+    if state.get("convert_status") in _IN_FLIGHT:
+        state["convert_status"] = "done"
+        state.pop("convert_error", None)
+    ocr_ahead = state.get("ocr_status") in _IN_FLIGHT and "ocr" not in kinds
+    if ocr_ahead:
+        state["ocr_status"] = "queued"
+        # Extraction queues OCR itself for a file it finds in need of it.
+        if not (extracting and state["needs_ocr"]):
+            jobs.append(queue.Job("ocr", new_att.id))
+    elif state.get("ocr_status") in _IN_FLIGHT:
+        state["ocr_status"] = "done"
+    if state.get("outline_status") in _IN_FLIGHT:
+        state["outline_status"] = "queued"
+        # Likewise, and OCR always goes on to the outline.
+        if not ocr_ahead and not (extracting and state["needs_outline"]):
+            jobs.append(queue.Job("outline", new_att.id))
+
+    if proc is not None:
+        db.add(AttachmentProcessing(attachment_id=new_att.id, **state))
+    return jobs
