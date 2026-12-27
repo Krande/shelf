@@ -2,9 +2,9 @@
 
 Runs against an attachment row that was just uploaded: fetches the
 object body via obstore, extracts plain text with pypdf, and writes
-the result back onto the attachment row. The Postgres-side
-``tsv`` GENERATED column picks up the new ``text_content`` on commit
-so search is live as soon as the transaction commits.
+the result back onto the attachment row plus one ``attachment_pages``
+row per page. Search reads the latter, so it is live as soon as the
+transaction commits.
 
 Heuristics:
 
@@ -44,6 +44,7 @@ from ..services.pdf_quality import (
     assess_text_quality,
     count_pypdf_outline,
 )
+from ._text import storable_text
 
 log = logging.getLogger("shelf.worker.extract")
 
@@ -178,16 +179,26 @@ async def extract_attachment(attachment_id: str | uuid.UUID) -> None:
         )
         new_ocr_status = "queued" if should_enqueue_ocr else prior_ocr_status
 
-        # Phase C trigger: same shape as OCR.
+        # Phase C trigger. An outline nobody asked for never replaces
+        # bookmarks the document has, however few (``needs_outline`` may
+        # still call them thin); ``outline.queue_outline_after_ocr`` goes
+        # by the same rule. A row already ``queued`` is an outline that
+        # was decided on or asked for and hasn't been made: its message
+        # may be lost, so publish it again whatever the document has. If
+        # it wasn't lost, the worker skips the second one.
         prior_outline_status = (
             existing.outline_status if existing else "untouched"
         )
-        should_enqueue_outline = needs_outline and prior_outline_status in (
-            "untouched",
-            "queued",
+        starts_outline = (
+            prior_outline_status == "untouched"
+            and needs_outline
+            and toc_count == 0
+        )
+        should_enqueue_outline = (
+            starts_outline or prior_outline_status == "queued"
         )
         new_outline_status = (
-            "queued" if should_enqueue_outline else prior_outline_status
+            "queued" if starts_outline else prior_outline_status
         )
 
         await db.execute(
@@ -221,7 +232,14 @@ async def extract_attachment(attachment_id: str | uuid.UUID) -> None:
                     "needs_ocr": quality.needs_ocr,
                     "needs_outline": needs_outline,
                     "ocr_status": new_ocr_status,
-                    "outline_status": new_outline_status,
+                    # Only when it changes: the outline worker may have
+                    # moved on since the row was read, and drops its
+                    # result if it finds the status put back.
+                    **(
+                        {"outline_status": "queued"}
+                        if starts_outline
+                        else {}
+                    ),
                     "updated_at": now,
                 },
             )
@@ -329,11 +347,10 @@ def _extract_pages_and_toc(
         except Exception:
             log.exception("page %d extract failed", idx)
             t = ""
-        # Postgres TEXT can't store NUL bytes — pypdf occasionally
-        # emits one for control sequences in odd PDFs. Strip rather
-        # than fail the whole row.
-        if "\x00" in t:
-            t = t.replace("\x00", "")
+        # pypdf passes on what a font's character map says, NUL and
+        # half surrogate pairs included. Clean up rather than fail the
+        # whole document.
+        t = storable_text(t)
         try:
             width, height = _display_size(page)
         except Exception:

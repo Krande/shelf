@@ -1,7 +1,7 @@
 """Per-item rich-text notes.
 
 Each note carries TipTap-authored HTML alongside a plain-text twin
-that powers the `tsv` column. The plain text is extracted server-side
+for previews. The plain text is extracted server-side
 from the HTML — relying on the client to send both invites drift; the
 canonical text projection always comes from the same place.
 
@@ -47,8 +47,8 @@ def html_to_text(html: str) -> str:
     """Cheap, dependency-free HTML → plain text. Block-level closers
     become newlines so list items / paragraphs stay separated, then
     everything between angle brackets is stripped and entities
-    decoded. Good enough to feed into to_tsvector and to render as a
-    list-row preview; not a sanitizer."""
+    decoded. Good enough to render as a list-row preview; not a
+    sanitizer."""
     if not html:
         return ""
     s = _BLOCK_BREAK_TAGS.sub("\n", html)

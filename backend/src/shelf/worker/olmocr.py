@@ -40,6 +40,7 @@ import obstore
 from .. import config
 from ..services import queue, storage
 from ._db_client import get_db, pdf_base_key
+from .outline import queue_outline_after_ocr
 
 log = logging.getLogger("shelf.worker.olmocr")
 
@@ -147,14 +148,16 @@ async def olmocr_attachment(attachment_id: str | uuid.UUID) -> None:
         clear=["progress_done", "progress_total"],
     )
 
-    # Chain into outline + extract. Outline runs on the CPU pod
-    # (font heuristic, no GPU) and produces its own derivation.
-    # Extract re-reads the OCR'd text into the searchable index.
-    await db.upsert_processing(aid, {"outline_status": "queued"})
-    await queue.publish_outline(aid)
+    # Chain into outline (when one is wanted) + extract. Outline runs on
+    # the CPU pod (font heuristic, no GPU) and produces its own
+    # derivation. Extract re-reads the OCR'd text into the searchable
+    # index.
+    outlined = await queue_outline_after_ocr(aid, body)
     await queue.publish_extract(aid)
     log.info(
-        "ocr-gpu complete for %s; outline + re-extract enqueued", aid
+        "ocr-gpu complete for %s; %sre-extract enqueued",
+        aid,
+        "outline + " if outlined else "",
     )
 
 
