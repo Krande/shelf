@@ -55,7 +55,7 @@ interface Props {
   onSubmit: (payload: ItemFormSubmission) => void;
   onClose: () => void;
   loading?: boolean;
-  /** Why the last save failed. */
+  /** Why the last save failed: the reason, then a line per detail. */
   error?: string | null;
   /** False for a form that floats over a page the user still wants to
    *  read — the reader, where the PDF holds the answers being typed in.
@@ -149,6 +149,7 @@ function OpenItemForm({
   const close = loading ? undefined : onClose;
 
   const fields = fieldsForType(itemType);
+  const [reason, ...details] = (error ?? "").split("\n");
 
   function setField(field: string, value: string) {
     setData((d) => ({ ...d, [field]: value }));
@@ -158,14 +159,16 @@ function OpenItemForm({
     e.preventDefault();
     const payload: ItemData = { ...data };
     if (creators.length > 0) payload.creators = creators;
-    else delete payload.creators;
+    else if (initial?.data.creators?.length) delete payload.creators;
     // Tags moved out of `data` into the normalised tags table; strip
     // the legacy key on save so older items get cleaned up on next
     // edit.
     delete (payload as Record<string, unknown>).tags;
-    // Strip empty strings so updates don't litter the JSON with "".
+    // Strip empty strings so updates don't litter the JSON with "". One
+    // that was there already stays: dropping it would count as an edit
+    // and could clash with somebody else's.
     for (const key of Object.keys(payload)) {
-      if (payload[key] === "") delete payload[key];
+      if (payload[key] === "" && initial?.data[key] !== "") delete payload[key];
     }
     onSubmit({
       item_type: itemType,
@@ -360,13 +363,14 @@ function OpenItemForm({
       </div>
 
       {error && (
-        <p
+        <div
           role="alert"
-          className="shrink-0 border-t px-4 py-2 text-sm text-red-600"
+          className="max-h-[45vh] shrink-0 overflow-y-auto whitespace-pre-line break-words border-t px-4 py-2 text-sm"
           style={{ borderColor: "var(--color-border)" }}
         >
-          Could not save: {error}
-        </p>
+          <p className="text-red-600">Could not save: {reason}</p>
+          {details.length > 0 && <p>{details.join("\n")}</p>}
+        </div>
       )}
 
       <div

@@ -7,11 +7,13 @@ import { DocumentInfoPanel } from "./DocumentInfoPanel";
 import type { Item } from "@/api/items";
 import type { SpaceRole } from "@/api/spaces";
 import {
+  conflict,
   makeQueryClient,
   mockApi,
   mockFetch,
   refuse,
   renderWithProviders,
+  sequence,
 } from "@/test/utils";
 
 const ITEM: Item = {
@@ -187,6 +189,51 @@ describe("editing from the reader", () => {
     await click("Save");
     expect(await screen.findByRole("alert")).toHaveTextContent("Title is locked");
     expect(screen.getByDisplayValue("New title")).toBeInTheDocument();
+  });
+
+  it("names what changed meanwhile, and replaces only that when saved again", async () => {
+    const theirs = {
+      title: "Their title",
+      publicationTitle: "Theirs too",
+      creators: [{ creatorType: "author", firstName: "Ada", lastName: "Author" }],
+    };
+    const writes = api({
+      "PATCH /api/items/item-1": sequence(
+        conflict(["item_type", "title", "creators", "volume"], {
+          item_type: "report",
+          data: theirs,
+        }),
+        ITEM,
+      ),
+    });
+    render();
+    await screen.findByText("fatigue");
+    await click("Edit");
+    await retitle();
+    await click("Save");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("also changed somewhere else");
+    expect(alert).toHaveTextContent("Item Type is now “Report”.");
+    expect(alert).toHaveTextContent("Title is now “Their title”.");
+    expect(alert).toHaveTextContent("The list of creators is now “Ada Author”.");
+    expect(alert).toHaveTextContent("Volume is now empty.");
+    expect(alert).toHaveTextContent("Save again");
+    expect(screen.getByDisplayValue("New title")).toBeInTheDocument();
+    await click("Save");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(writes.map((w) => (w.body as { base: unknown }).base)).toEqual([
+      { item_type: ITEM.item_type, data: ITEM.data },
+      // publicationTitle stays as the form knows it: with their value here,
+      // the old one in the form would count as a change and undo theirs.
+      {
+        item_type: "report",
+        data: {
+          title: theirs.title,
+          publicationTitle: "J. Struct.",
+          creators: theirs.creators,
+        },
+      },
+    ]);
   });
 
   it("keeps what was typed when another attachment is opened", async () => {
