@@ -101,6 +101,15 @@ describe("buildSubcollectionGroups", () => {
     ).toEqual([]);
   });
 
+  it("lists each folder once when the open one is in a loop", () => {
+    const loop = [coll("a", "A", "b"), coll("b", "B", "a"), coll("c", "C", "b")];
+    const groups = buildSubcollectionGroups("a", loop, [
+      doc("inB", ["b"]),
+      doc("inC", ["c"]),
+    ]);
+    expect(groups.map((g) => g.path)).toEqual([["B"], ["B", "C"]]);
+  });
+
   it("returns nothing when there are no documents", () => {
     expect(buildSubcollectionGroups("root", TREE, [])).toEqual([]);
   });

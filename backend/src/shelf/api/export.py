@@ -561,7 +561,10 @@ async def _collection_tree(
         ).where(Collection.space_id == space_id)
     memberships: dict[uuid.UUID, list[uuid.UUID]] = {}
     for item_id, cid in (await db.execute(stmt)).all():
-        memberships.setdefault(item_id, []).append(cid)
+        # Collections that are each other's parent hang from no root, so
+        # the walk above never got to them and they have no folder.
+        if cid in folders:
+            memberships.setdefault(item_id, []).append(cid)
     return _Tree(
         collections=collections, memberships=memberships, folders=folders
     )
