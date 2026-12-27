@@ -174,6 +174,23 @@ export function mockApi(routes: Record<string, unknown>): ApiCall[] {
   return writes;
 }
 
+/** Answers one request after the other; the last answer repeats. */
+export function sequence(...answers: unknown[]): () => unknown {
+  let n = 0;
+  return () => answers[Math.min(n++, answers.length - 1)];
+}
+
+/** The answer to saving an item whose `fields` others have changed. */
+export function conflict(
+  fields: string[],
+  current: { item_type: string; data: object },
+): Response {
+  return Response.json(
+    { detail: "Changed meanwhile", fields, current },
+    { status: 409 },
+  );
+}
+
 /** An error answer with the server's explanation in `detail`. */
 export function refuse(detail: string, status = 403): Response {
   return Response.json({ detail }, { status });
