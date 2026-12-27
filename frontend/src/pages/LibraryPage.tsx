@@ -58,7 +58,13 @@ import {
   PREF_SUBCOLLECTION_AUTO_EXPAND_BELOW,
   usePref,
 } from "@/auth/prefs";
-import { editTarget, saveItem, type EditTarget } from "@/lib/saveItem";
+import {
+  baseAfter,
+  editTarget,
+  saveErrorText,
+  saveItem,
+  type EditTarget,
+} from "@/lib/saveItem";
 import { buildSubcollectionGroups } from "@/lib/subcollections";
 import {
   ALL_SEARCH_SCOPES,
@@ -74,6 +80,7 @@ import {
   scopeLabel,
   scopeRankOrder,
   type Item,
+  type ItemFields,
   type ItemSort,
   type ItemStatus,
   type SearchScope,
@@ -1180,7 +1187,7 @@ export default function LibraryPage() {
   const [editing, setEditing] = useState<EditTarget | null>(null);
   // The item a failed "New item" did create before a later step failed.
   // Saving again continues with it instead of creating a second one.
-  const createdItem = useRef<Item | null>(null);
+  const createdItem = useRef<{ item: Item; base: ItemFields } | null>(null);
 
   const save = useMutation({
     mutationFn: ({
@@ -1192,12 +1199,21 @@ export default function LibraryPage() {
     }) =>
       saveItem({
         slug: target?.slug ?? slug!,
-        item: target?.item ?? createdItem.current,
+        item: target?.item ?? createdItem.current?.item ?? null,
+        base: target?.base ?? createdItem.current?.base,
         form,
-        onWritten: (item) => {
-          if (!target) createdItem.current = item;
+        // A later step can still fail; what was sent is saved by then.
+        onWritten: (item, base) => {
+          if (target) setEditing((now) => now && { ...now, base });
+          else createdItem.current = { item, base };
         },
       }),
+    onError: (e, { target }) => {
+      const created = createdItem.current;
+      if (target) {
+        setEditing((now) => now && { ...now, base: baseAfter(e, now.base) });
+      } else if (created) created.base = baseAfter(e, created.base);
+    },
     onSuccess: ({ item, createdTags }, { target }) => {
       if (createdTags.length > 0) {
         // Push the new tag rows into the cache so the next render
@@ -1651,7 +1667,7 @@ export default function LibraryPage() {
       slug={editing?.slug ?? slug}
       initial={editing?.initial}
       loading={save.isPending}
-      error={save.error && errorText(save.error)}
+      error={save.error && saveErrorText(save.error)}
       onSubmit={(form) => save.mutate({ target: editing, form })}
       onClose={() => setFormOpen(false)}
     />

@@ -4,8 +4,9 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 import { Lock, Pencil, Plus, Trash2, Users } from "lucide-react";
-import { errorText } from "@/api/client";
+import { ApiError, errorText } from "@/api/client";
 import {
   type Note,
   createNote,
@@ -57,15 +58,34 @@ function ItemNotes({ itemId }: { itemId: string }) {
   const saveKey = ["save-note", itemId];
   const saveDraft = useMutation({
     mutationKey: saveKey,
-    mutationFn: ({ noteId, html }: NoteDraft) =>
-      noteId === "" ? createNote(itemId, html) : updateNote(noteId, html),
+    mutationFn: ({ noteId, html, base }: NoteDraft) =>
+      noteId === ""
+        ? createNote(itemId, html)
+        : updateNote(noteId, html, base),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["notes", itemId] });
       setNoteDraft(itemId, null);
     },
     // Kept with the draft: the panel may be on another item by now.
-    onError: (e, failed) =>
-      setNoteDraft(itemId, { ...failed, error: errorText(e) }),
+    onError: (e, failed) => {
+      const theirs =
+        e instanceof ApiError && e.status === 409
+          ? (e.body as { content_html?: string } | null)?.content_html
+          : undefined;
+      if (theirs === undefined) {
+        setNoteDraft(itemId, { ...failed, error: errorText(e) });
+        return;
+      }
+      setNoteDraft(itemId, {
+        ...failed,
+        error: "it was also changed somewhere else after you began editing.",
+        // Shown from here on, so saving again means replacing it.
+        theirs,
+        base: theirs,
+      });
+      // For the text the row shows once the draft is discarded.
+      qc.invalidateQueries({ queryKey: ["notes", itemId] });
+    },
   });
   // Counted across panels, so leaving the item and coming back while a
   // save is running doesn't offer to save the same draft again.
@@ -83,23 +103,44 @@ function ItemNotes({ itemId }: { itemId: string }) {
   });
 
   function setDraft(html: string) {
-    if (editingId !== null) setNoteDraft(itemId, { noteId: editingId, html });
+    if (editingId !== null) {
+      setNoteDraft(itemId, { ...draft, noteId: editingId, html, error: undefined });
+    }
   }
   function startCreate() {
     setNoteDraft(itemId, { noteId: "", html: "" });
   }
   function startEdit(n: Note) {
-    setNoteDraft(itemId, { noteId: n.id, html: n.content_html });
+    setNoteDraft(itemId, {
+      noteId: n.id,
+      html: n.content_html,
+      base: n.content_html,
+    });
   }
   function cancel() {
     setNoteDraft(itemId, null);
   }
   function save() {
     if (!draft || editingId === null) return;
-    const next = { noteId: editingId, html: draft.html };
+    // Nothing to write, and it would put back what was there when the
+    // editing began if the note has been changed since.
+    if (editingId !== "" && draft.html === draft.base) {
+      setNoteDraft(itemId, null);
+      qc.invalidateQueries({ queryKey: ["notes", itemId] });
+      return;
+    }
+    const next = { ...draft, noteId: editingId, error: undefined };
     setNoteDraft(itemId, next);
     saveDraft.mutate(next);
   }
+
+  // What a refusal shows goes above the buttons and pushes them down, out
+  // of a panel that scrolls. They are the way on, so they stay in view.
+  const actions = useRef<HTMLDivElement>(null);
+  const theirs = draft?.theirs;
+  useEffect(() => {
+    if (theirs !== undefined) actions.current?.scrollIntoView?.({ block: "nearest" });
+  }, [theirs]);
 
   const text = draft?.html ?? "";
   const saveError = draft?.error && (
@@ -180,7 +221,26 @@ function ItemNotes({ itemId }: { itemId: string }) {
                     disabled={saving}
                   />
                   {saveError}
-                  <div className="flex justify-end gap-2">
+                  {draft?.theirs !== undefined && (
+                    <div className="space-y-1 text-xs">
+                      <p>
+                        This is what the note says now. Save again to replace it
+                        with your text, or Cancel to keep it.
+                      </p>
+                      <div
+                        role="region"
+                        aria-label="The note as it is now"
+                        tabIndex={0}
+                        className="tiptap-rendered max-h-40 overflow-y-auto rounded border p-2 text-sm"
+                        style={{ borderColor: "var(--color-border)" }}
+                        // eslint-disable-next-line react/no-danger
+                        dangerouslySetInnerHTML={{
+                          __html: sanitizeNoteHtml(draft.theirs),
+                        }}
+                      />
+                    </div>
+                  )}
+                  <div ref={actions} className="flex justify-end gap-2">
                     <button
                       type="button"
                       onClick={cancel}

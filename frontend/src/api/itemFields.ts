@@ -35,6 +35,11 @@ export interface Creator {
   name?: string; // single-field name for orgs
 }
 
+export function creatorName(c: Partial<Creator>): string {
+  if (c.name) return c.name;
+  return [c.firstName, c.lastName].filter(Boolean).join(" ").trim();
+}
+
 export const ITEM_TYPES: { value: ItemType; label: string }[] = [
   // First in the list rather than alphabetical: on an engineering
   // instance it is the type most items are.

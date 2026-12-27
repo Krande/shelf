@@ -137,9 +137,17 @@ export interface ItemCreate {
   data?: ItemData;
 }
 
+export interface ItemFields {
+  item_type: string;
+  data: ItemData;
+}
+
 export interface ItemUpdate {
   item_type?: string;
   data?: ItemData;
+  /** What the edit started from. The server then writes only what was
+   *  changed, and refuses (409) what somebody else has changed too. */
+  base?: ItemFields;
 }
 
 export interface ListItemsResponse {

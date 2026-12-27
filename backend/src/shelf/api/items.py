@@ -25,6 +25,7 @@ from enum import StrEnum
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, Select, and_, case, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,6 +55,7 @@ from ..models import (
 )
 from ..services import storage
 from ..services.audit import AuditAction, item_label, record
+from ..services.edit_merge import merge_edit
 from ..services.pins import effective_pins
 
 router = APIRouter(tags=["items"])
@@ -119,9 +121,30 @@ class ItemCreate(BaseModel):
     data: dict[str, Any] = {}
 
 
+class ItemBase(BaseModel):
+    """An item's fields as the client loaded them."""
+
+    item_type: str
+    data: dict[str, Any]
+
+
 class ItemUpdate(BaseModel):
+    """`data` replaces the whole metadata. With `base`, only what differs
+    between the two is written, and a field somebody else has changed
+    since is answered with 409 (see ItemConflict)."""
+
     item_type: str | None = None
     data: dict[str, Any] | None = None
+    base: ItemBase | None = None
+
+
+class ItemConflict(BaseModel):
+    """Nothing was saved. `current` holds what the fields in `fields` are
+    now; a field missing from `current.data` has been removed."""
+
+    detail: str
+    fields: list[str]
+    current: ItemBase
 
 
 class ItemResponse(BaseModel):
@@ -531,6 +554,19 @@ async def _resolve_item(
     space = await db.get(Space, item.space_id)
     await require_space_role(db, space, user.id, minimum, label="Item not found")
     return item
+
+
+async def lock_item(db: AsyncSession, item: Item) -> None:
+    """Read `item` again and keep others from writing it until the commit.
+
+    For a write that depends on what the item holds. FOR NO KEY UPDATE, so
+    that rows referring to the item can still be added meanwhile.
+    """
+    locked = await db.get(
+        Item, item.id, populate_existing=True, with_for_update={"key_share": True}
+    )
+    if locked is None or locked.deleted_at is not None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Item not found")
 
 
 @router.get("/api/spaces/{slug}/items", response_model=ListItemsResponse)
@@ -944,15 +980,45 @@ async def fulltext_hits(
     return out
 
 
-@router.patch("/api/items/{item_id}", response_model=ItemResponse)
+@router.patch(
+    "/api/items/{item_id}",
+    response_model=ItemResponse,
+    responses={409: {"model": ItemConflict}},
+)
 async def update_item(
     item_id: uuid.UUID,
     payload: ItemUpdate,
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_session)],
-) -> dict[str, Any]:
+) -> dict[str, Any] | JSONResponse:
     item = await _resolve_item(db, user, item_id, minimum=SPACE_ROLE_EDITOR)
+    # Another save may have been committed since that read, or be about to.
+    await lock_item(db, item)
     changed: list[str] = []
+    if payload.base is not None:
+        base = payload.base
+        # The type is merged like a field of its own.
+        merged_type, fields = merge_edit(
+            {"item_type": base.item_type},
+            {"item_type": payload.item_type or base.item_type},
+            {"item_type": item.item_type},
+        )
+        merged_data, data_fields = merge_edit(
+            base.data,
+            base.data if payload.data is None else payload.data,
+            item.data,
+        )
+        fields += data_fields
+        if fields:
+            return JSONResponse(
+                ItemConflict(
+                    detail="Somebody else changed this meanwhile: " + ", ".join(fields),
+                    fields=fields,
+                    current=ItemBase(item_type=item.item_type, data=item.data),
+                ).model_dump(),
+                status.HTTP_409_CONFLICT,
+            )
+        payload = ItemUpdate(item_type=merged_type["item_type"], data=merged_data)
     if payload.item_type is not None and payload.item_type != item.item_type:
         changed.append("item_type")
     if payload.data is not None:
