@@ -333,9 +333,9 @@ export function copyItem(
 
 export interface FulltextHit {
   page_number: number;
-  // Server-rendered HTML — only ts_headline's <mark> tags are
-  // emitted; the surrounding text is escaped by Postgres before the
-  // tags are inserted. Render via dangerouslySetInnerHTML.
+  // Server-rendered HTML: `_build_snippet` in the backend's api/items.py
+  // escapes the page text with html.escape and puts one <mark> around
+  // the match. Render via dangerouslySetInnerHTML.
   snippet_html: string;
 }
 
