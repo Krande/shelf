@@ -1,7 +1,8 @@
 """olmocr_runner's own behaviour: what counts as a failed run.
 
 ``ocr_page`` is faked, so these need neither a GPU nor the model; the
-PDFs are real and go through PyMuPDF.
+PDFs are real and go through PyMuPDF. Loading the model is tested with
+stand-ins for torch and transformers, which this environment doesn't have.
 """
 
 from __future__ import annotations
@@ -9,6 +10,8 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import fitz
 import pytest
@@ -181,3 +184,40 @@ def test_model_load_failure_is_an_error(
     with pytest.raises(OSError, match="weights not found"):
         runner.main()
     assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("capability", "vram_mb", "model_id", "quantized"),
+    [
+        ("8.6", 24000, "allenai/olmOCR-2-7B-1025-FP8", False),
+        ("8.6", 8000, "allenai/olmOCR-2-7B-1025", True),
+        ("6.1", 11000, "allenai/olmOCR-2-7B-1025", True),
+    ],
+)
+def test_every_profile_loads_safetensors_only(
+    monkeypatch: pytest.MonkeyPatch,
+    capability: str,
+    vram_mb: int,
+    model_id: str,
+    quantized: bool,
+) -> None:
+    """Pickle weights would go through torch.load, which can run code."""
+    transformers = MagicMock()
+    from_pretrained = (
+        transformers.Qwen2_5_VLForConditionalGeneration.from_pretrained
+    )
+    model = from_pretrained.return_value.eval.return_value
+    model.parameters.side_effect = lambda: iter([SimpleNamespace(device="cuda:0")])
+    monkeypatch.setitem(sys.modules, "torch", MagicMock())
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+    profile = runner.build_profile(
+        {"gpu_compute_capability": capability, "gpu_vram_mb": vram_mb}
+    )
+    runner.load_model(profile)
+
+    from_pretrained.assert_called_once()
+    assert from_pretrained.call_args.args == (model_id,)
+    kwargs = from_pretrained.call_args.kwargs
+    assert kwargs["use_safetensors"] is True
+    assert ("quantization_config" in kwargs) is quantized

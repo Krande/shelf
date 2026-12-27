@@ -370,7 +370,7 @@ the migration Job. `issueReporting.allowedHosts` sets the Forgejo allow-list.
 
 ## OIDC / SSO
 
-Providers are a JSON list and none is special-cased — Authentik, Keycloak, Entra ID, Google, or anything else OIDC-compliant. Endpoints come from `{issuer}/.well-known/openid-configuration`.
+Providers are a JSON list and none is special-cased — Authentik, Keycloak, Entra ID, Google, or anything else OIDC-compliant. Endpoints come from `{issuer}/.well-known/openid-configuration`, and the `issuer` in that document has to be the configured one (a trailing slash doesn't matter): the login client refuses any other, so the API doesn't start with it. Two settings that cause it are Entra ID with a domain name or `common` where the tenant ID belongs, and Authentik with one issuer shared by all applications instead of one per provider.
 
 ```
 SHELF_OIDC_PROVIDERS='[{"name":"authentik","issuer":"https://authentik.example.com/application/o/shelf/","client_id":"...","client_secret":"..."}]'

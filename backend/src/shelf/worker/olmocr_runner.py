@@ -146,8 +146,10 @@ def load_model(profile: dict[str, Any]) -> tuple[Any, Any, Any]:
     sys.stderr.write(f"olmocr_runner: loading {model_id} ({dtype_name})\n")
     sys.stderr.flush()
     t0 = time.time()
+    # Without use_safetensors=True, a repository that has no safetensors file
+    # is loaded from its pickle weights, through torch.load.
     model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-        model_id, **load_kwargs
+        model_id, use_safetensors=True, **load_kwargs
     ).eval()
     processor = AutoProcessor.from_pretrained(PROCESSOR_ID)
     device = next(model.parameters()).device
