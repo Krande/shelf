@@ -127,9 +127,9 @@ export function PageCanvas({
   } | null>(null);
 
   // The PDF's own hyperlinks on this page. Independent of the canvas
-  // render effect because it doesn't depend on scale — the rects come
-  // back in PDF user-space and the overlay scales them itself, so a
-  // zoom change re-lays-out the same links instead of re-reading them.
+  // render effect because it doesn't depend on scale — the boxes come
+  // back for scale 1 and the overlay scales them itself, so a zoom
+  // change re-lays-out the same links instead of re-reading them.
   const [links, setLinks] = useState<PageLink[]>([]);
   useEffect(() => {
     let cancelled = false;
@@ -661,7 +661,6 @@ export function PageCanvas({
         <LinkOverlay
           links={links}
           renderScale={renderScale}
-          pageHeight={native.height}
           onFollowLink={onFollowLink}
         />
       )}
@@ -699,22 +698,18 @@ export function PageCanvas({
 function LinkOverlay({
   links,
   renderScale,
-  pageHeight,
   onFollowLink,
 }: {
   links: PageLink[];
   renderScale: number;
-  /** Native (scale=1) page height in PDF user-space; needed to flip
-   *  the y-axis from PDF (origin bottom-left) to CSS (origin top). */
-  pageHeight: number;
   onFollowLink: (page: number) => void;
 }) {
   return (
     <div className="shelf-links">
-      {links.map(({ rect: [x, y, w, h], page, url, label }, idx) => {
+      {links.map(({ box: [left, top, w, h], page, url, label }, idx) => {
         const style = {
-          left: `${x * renderScale}px`,
-          top: `${(pageHeight - y - h) * renderScale}px`,
+          left: `${left * renderScale}px`,
+          top: `${top * renderScale}px`,
           width: `${w * renderScale}px`,
           height: `${h * renderScale}px`,
         };
