@@ -12,8 +12,8 @@ vi.mock("@/api/pdfWorkerSetup", () => ({
       promise: Promise.resolve({
         numPages: 1,
         getOptionalContentConfig: async () => [],
-        destroy: async () => {},
       }),
+      destroy: async () => {},
     }),
   },
 }));

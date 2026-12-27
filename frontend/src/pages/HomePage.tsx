@@ -769,9 +769,9 @@ export default function HomePage() {
                   </span>
                   <span
                     className="min-w-0 flex-1"
-                    // ts_headline output is escaped by Postgres before
-                    // its <mark>/</mark> tags are inserted, so this is
-                    // safe to render as HTML — same contract as
+                    // The server escapes the page text and adds only
+                    // its own <mark> around the match, so this is safe
+                    // to render as HTML — same contract as
                     // FulltextHitsRow uses in the library.
                     dangerouslySetInnerHTML={{ __html: entry.snippetHtml }}
                   />
