@@ -176,18 +176,32 @@ button {
 /* Find-result highlights are absolute-positioned overlay divs
    sized to the real rendered rectangles of the matched text (via
    Range.getClientRects on the text-layer text node). Painting them
-   as siblings of the pdfjs spans avoids any per-character alignment
+   apart from the pdfjs spans avoids any per-character alignment
    issue caused by the text-layer's system-font + transform fudge —
-   the browser knows the actual glyph rectangles. */
-.shelf-textlayer .shelf-find-rect {
+   the browser knows the actual glyph rectangles.
+
+   Their layer lies over the text layer rather than being part of it:
+   pdfjs turns the text layer on a page stored with /Rotate, and the
+   rectangles are already in upright coordinates. */
+.shelf-find-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  /* As pdfjs has it on the text layer: the marks keep their colours
+     in a forced-colours mode. */
+  forced-color-adjust: none;
+}
+.shelf-find-rect {
   position: absolute;
   pointer-events: none;
   border-radius: 2px;
 }
-.shelf-textlayer .shelf-find-rect.shelf-find-match {
+.shelf-find-rect.shelf-find-match {
   background-color: rgba(255, 235, 59, 0.5);
 }
-.shelf-textlayer .shelf-find-rect.shelf-find-current {
+.shelf-find-rect.shelf-find-current {
   background-color: rgba(255, 152, 0, 0.75);
 }
 
