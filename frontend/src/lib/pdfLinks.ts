@@ -12,8 +12,6 @@
 
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 
-import type { Rect } from "@/api/annotations";
-
 /** What pdfjs calls a destination: a named one, or an explicit array. */
 export type PdfDest = string | unknown[] | null;
 
@@ -50,8 +48,9 @@ export async function destToPage(
 
 /** One hyperlink baked into the PDF. Exactly one of `page` / `url`. */
 export interface PageLink {
-  /** [x, y, w, h] in PDF user-space, origin bottom-left. */
-  rect: Rect;
+  /** [left, top, width, height] on the page as it is shown at scale 1,
+   *  origin top-left: the page's rotation and CropBox are applied. */
+  box: [number, number, number, number];
   /** Target page for an internal link (1-based), null for an external one. */
   page: number | null;
   /** Target URL for an external link, null for an internal one. */
@@ -81,29 +80,32 @@ export async function pageLinks(
     url?: string;
     dest?: PdfDest;
   }>;
+  const viewport = pdfPage.getViewport({ scale: 1 });
   const out: PageLink[] = [];
   for (const a of raw) {
     if (a.subtype !== "Link") continue;
     const r = a.rect;
     if (!r || r.length < 4) continue;
-    // PDF rects are two opposite corners in either order; normalise to
-    // origin + size before anything tries to lay one out.
-    const [x1, y1, x2, y2] = r;
-    const rect: Rect = [
+    // Two opposite corners in either order, both in the PDF and once
+    // turned; normalise to origin + size before anything tries to lay
+    // one out.
+    const [x1, y1] = viewport.convertToViewportPoint(r[0], r[1]);
+    const [x2, y2] = viewport.convertToViewportPoint(r[2], r[3]);
+    const box: PageLink["box"] = [
       Math.min(x1, x2),
       Math.min(y1, y2),
       Math.abs(x2 - x1),
       Math.abs(y2 - y1),
     ];
-    if (rect[2] <= 0 || rect[3] <= 0) continue;
+    if (box[2] <= 0 || box[3] <= 0) continue;
 
     if (typeof a.url === "string" && a.url) {
-      out.push({ rect, page: null, url: a.url, label: a.url });
+      out.push({ box, page: null, url: a.url, label: a.url });
       continue;
     }
     const page = await destToPage(doc, a.dest ?? null);
     if (page != null) {
-      out.push({ rect, page, url: null, label: `Page ${page}` });
+      out.push({ box, page, url: null, label: `Page ${page}` });
     }
   }
   return out;

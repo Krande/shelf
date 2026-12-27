@@ -65,10 +65,36 @@ it("reads the outline, and each entry leads to its page", async () => {
 
 it("reads the links on a page", async () => {
   expect(await pageLinks(doc, await doc.getPage(1))).toEqual([
-    { rect: [40, 250, 100, 20], page: 3, url: null, label: "Page 3" },
-    { rect: [40, 210, 100, 20], page: null, url: PDF_URL, label: PDF_URL },
+    { box: [40, 130, 100, 20], page: 3, url: null, label: "Page 3" },
+    { box: [40, 170, 100, 20], page: null, url: PDF_URL, label: PDF_URL },
   ]);
   expect(await pageLinks(doc, await doc.getPage(2))).toEqual([]);
+});
+
+const CROP = "/CropBox [20 30 280 380]";
+
+it.each([
+  // The page's entries, then the internal and the external link's box.
+  ["/Rotate 0", [40, 130, 100, 20], [40, 170, 100, 20]],
+  ["/Rotate 90", [250, 40, 20, 100], [210, 40, 20, 100]],
+  ["/Rotate 180", [160, 250, 100, 20], [160, 210, 100, 20]],
+  ["/Rotate 270", [130, 160, 20, 100], [170, 160, 20, 100]],
+  [CROP, [20, 110, 100, 20], [20, 150, 100, 20]],
+  [`/Rotate 90 ${CROP}`, [220, 20, 20, 100], [180, 20, 20, 100]],
+  [`/Rotate 180 ${CROP}`, [140, 220, 100, 20], [140, 180, 100, 20]],
+  [`/Rotate 270 ${CROP}`, [110, 140, 20, 100], [150, 140, 20, 100]],
+])("places the links on a page with %s", async (entries, internal, external) => {
+  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const task = pdfjs.getDocument({ data: makePdf([["One"], ["Two"]], entries) });
+  try {
+    const doc = await task.promise;
+    expect(await pageLinks(doc, await doc.getPage(1))).toEqual([
+      { box: internal, page: 2, url: null, label: "Page 2" },
+      { box: external, page: null, url: PDF_URL, label: PDF_URL },
+    ]);
+  } finally {
+    await task.destroy();
+  }
 });
 
 it("lists the embedded files and reads one", async () => {

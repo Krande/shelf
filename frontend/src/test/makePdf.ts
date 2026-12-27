@@ -5,6 +5,7 @@
  * last page and to a URL; the outline has one entry per page, the second
  * one reached through a named destination, and "Details" nested under the
  * first. One text file is embedded and one layer is drawn on page 1.
+ * `pageEntries` goes into every page's dictionary, "/Rotate 90" say.
  */
 export const PDF_WIDTH = 300;
 export const PDF_HEIGHT = 400;
@@ -12,7 +13,10 @@ export const PDF_ATTACHMENT = { filename: "data.txt", text: "embedded text" };
 export const PDF_LAYER = "Grid";
 export const PDF_URL = "https://example.com/";
 
-export function makePdf(pages: string[][]): Uint8Array<ArrayBuffer> {
+export function makePdf(
+  pages: string[][],
+  pageEntries = "",
+): Uint8Array<ArrayBuffer> {
   const objects: string[] = [];
   const add = (body: string) => objects.push(body); // the new object's number
   const stream = (data: string, dict = "") =>
@@ -48,7 +52,7 @@ export function makePdf(pages: string[][]): Uint8Array<ArrayBuffer> {
         : "";
     set(
       pageRefs[i],
-      `<< /Type /Page /Parent ${ref(tree)} /MediaBox [0 0 ${PDF_WIDTH} ${PDF_HEIGHT}]` +
+      `<< /Type /Page /Parent ${ref(tree)} /MediaBox [0 0 ${PDF_WIDTH} ${PDF_HEIGHT}] ${pageEntries}` +
         ` /Resources << /Font << /F1 ${ref(font)} >> /Properties << /L1 ${ref(layer)} >> >>` +
         ` /Contents ${ref(content)} /Annots [${annots}] >>`,
     );
