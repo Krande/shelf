@@ -87,6 +87,7 @@ export function PageCanvas({
   const wrapperRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textLayerRef = useRef<HTMLDivElement>(null);
+  const findLayerRef = useRef<HTMLDivElement>(null);
   const [textLayerVersion, setTextLayerVersion] = useState(0);
   // An unpainted canvas is a blank box. Tracked so the placeholder can
   // say which page it is and that it is coming.
@@ -308,6 +309,8 @@ export function PageCanvas({
       // positions don't line up with the rendered glyphs — that was
       // the source of the find-highlight offset.
       textLayer.replaceChildren();
+      // The marks were measured on the text that just went away.
+      findLayerRef.current?.replaceChildren();
       const cssViewport = pdfPage.getViewport({ scale: renderScale });
       textLayer.style.setProperty(
         "--total-scale-factor",
@@ -319,6 +322,15 @@ export function PageCanvas({
         viewport: cssViewport,
       });
       textLayerTask = layer;
+      // pdfjs lays the text out on the page as stored and turns the
+      // layer with CSS. The size it sets needs --scale-round-x/-y,
+      // which only its own viewer defines, so here the layer falls back
+      // to the wrapper's size. On a quarter-turned page that has width
+      // and height swapped, and all the text lands beside its glyphs.
+      if (cssViewport.rotation % 180 !== 0) {
+        textLayer.style.width = `${cssViewport.height}px`;
+        textLayer.style.height = `${cssViewport.width}px`;
+      }
       try {
         await layer.render();
         if (!cancelled) {
@@ -485,13 +497,12 @@ export function PageCanvas({
   // uses.
   useEffect(() => {
     const textLayer = textLayerRef.current;
-    if (!textLayer) return;
+    const findLayer = findLayerRef.current;
+    if (!textLayer || !findLayer) return;
 
     // Drop any prior overlay divs from the previous query so we
     // start clean.
-    textLayer
-      .querySelectorAll(".shelf-find-rect")
-      .forEach((el) => el.remove());
+    findLayer.replaceChildren();
 
     const needle = findQuery.trim();
     if (!needle || textLayerVersion === 0) {
@@ -506,7 +517,7 @@ export function PageCanvas({
     const spans = Array.from(
       textLayer.querySelectorAll<HTMLSpanElement>("span"),
     );
-    const layerRect = textLayer.getBoundingClientRect();
+    const layerRect = findLayer.getBoundingClientRect();
 
     let occ = 0;
     let currentEl: HTMLElement | null = null;
@@ -535,8 +546,11 @@ export function PageCanvas({
 
         const isCurrent = occ === currentOccurrence;
         // getClientRects returns *visual* (post-transform) viewport
-        // coords. The new overlay div lives inside the textLayer,
-        // which is itself inside the pinch wrapper's CSS scale
+        // coords, so the new overlay div must not go inside the
+        // textLayer: pdfjs turns that with CSS on a page stored with
+        // /Rotate, which would turn the div a second time. It lives
+        // in a layer of its own beside it, never turned, which is
+        // itself inside the pinch wrapper's CSS scale
         // transform — anything we set via style.left gets multiplied
         // by the pinch scale on render. Divide the visual diff by
         // the current pinch.scale so the *layout-coord* placement
@@ -554,7 +568,7 @@ export function PageCanvas({
           div.style.top = `${(rect.top - layerRect.top) / s}px`;
           div.style.width = `${rect.width / s}px`;
           div.style.height = `${rect.height / s}px`;
-          textLayer.appendChild(div);
+          findLayer.appendChild(div);
           if (isCurrent && !currentEl) currentEl = div;
         }
 
@@ -642,6 +656,7 @@ export function PageCanvas({
           debugText ? " shelf-debug-text" : ""
         }`}
       />
+      <div ref={findLayerRef} className="shelf-find-layer" aria-hidden />
       {native && cssH != null && links.length > 0 && (
         <LinkOverlay
           links={links}
