@@ -170,6 +170,9 @@ transformers = ">=4.49"
 accelerate = "*"
 compressed-tensors = "*"
 bitsandbytes = "*"
+# The runner subsets the fallback fonts it adds to a PDF with it. The other
+# environments have it through ocrmypdf.
+fonttools = "*"
 
 # ── Environments ─────────────────────────────────────────────────────────────
 #

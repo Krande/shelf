@@ -32,7 +32,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import platform
+import re
 import sys
 import time
 from io import BytesIO
@@ -242,10 +244,125 @@ def _page_ranges(pages: list[int]) -> str:
     return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
 
 
+# One operator that picks a font, or one string of glyph ids, in the content
+# stream that TextWriter writes.
+_FONT_OR_GLYPHS_RE = re.compile(rb"/(\S+) \S+ Tf|<([0-9A-Fa-f]+)>")
+
+
+def _written_glyphs(
+    doc: Any, pages: list[int], first_new_xref: int
+) -> dict[int, set[int]]:
+    """The glyph ids used from each font this run added to ``doc``, by the
+    font's xref. ``pages`` are the indexes of the pages with new text, whose
+    last content stream is that text."""
+    used: dict[int, set[int]] = {}
+    for idx in pages:
+        page = doc[idx]
+        # Without the input's fonts: this also lists those of the forms on
+        # the page, which may go by the same names.
+        new_fonts = {
+            f[4].encode(): f[0]
+            for f in page.get_fonts()
+            if f[0] >= first_new_xref
+        }
+        glyphs: set[int] = set()
+        content = doc.xref_stream(page.get_contents()[-1])
+        for name, codes in _FONT_OR_GLYPHS_RE.findall(content):
+            if name:
+                glyphs = used.setdefault(new_fonts[name], set())
+            else:
+                raw = bytes.fromhex(codes.decode())
+                glyphs.update(
+                    int.from_bytes(raw[i : i + 2], "big")
+                    for i in range(0, len(raw), 2)
+                )
+    return used
+
+
+def _subset_font_file(data: bytes, glyphs: set[int]) -> bytes:
+    """``data``, a TrueType or OpenType font, with the outlines of
+    ``glyphs`` only. Glyph ids stay as they are: the text refers to them."""
+    from fontTools import subset
+    from fontTools.ttLib import TTFont
+
+    options = subset.Options(
+        retain_gids=True,
+        notdef_outline=True,
+        # The text is written glyph by glyph, without these tables.
+        layout_features=[],
+        hinting=False,
+        # Smaller here, and faster with many glyphs.
+        desubroutinize=True,
+    )
+    font = TTFont(BytesIO(data), lazy=True)
+    subsetter = subset.Subsetter(options)
+    subsetter.populate(gids=sorted(glyphs | {0}))
+    subsetter.subset(font)
+    out = BytesIO()
+    font.save(out)
+    return out.getvalue()
+
+
+def _subset_new_fonts(
+    doc: Any, pages: list[int], first_new_xref: int
+) -> None:
+    """Cut the fonts this run added down to the glyphs it wrote.
+
+    PyMuPDF embeds a fallback font whole, and the one for Chinese, Japanese
+    and Korean is 23 MB. ``Document.subset_fonts()`` isn't used: it works on
+    every font in the document, so it also takes the glyphs out of the
+    input's own that a form field needs to be filled in.
+    """
+
+    def ref(xref: int, key: str) -> int | None:
+        found = re.search(r"(\d+) 0 R", doc.xref_get_key(xref, key)[1])
+        return int(found.group(1)) if found else None
+
+    # Everything that can fail on a font comes before the first change.
+    changes: list[tuple[int, bytes, dict[int, str], str]] = []
+    for font, glyphs in _written_glyphs(doc, pages, first_new_xref).items():
+        cid_font = ref(font, "DescendantFonts")
+        descriptor = cid_font and ref(cid_font, "FontDescriptor")
+        if not cid_font or not descriptor:
+            continue
+        file = ref(descriptor, "FontFile2") or ref(descriptor, "FontFile3")
+        if not file:
+            continue
+        data = doc.xref_stream(file)
+        # helv itself is a bare CFF font of 33 kB, which is left whole.
+        if data[:4] not in (b"OTTO", b"\0\1\0\0", b"true"):
+            continue
+        smaller = _subset_font_file(data, glyphs)
+        # A subset's name starts with six capitals, different for each.
+        digest = hashlib.sha256(smaller).digest()
+        tag = "".join(chr(ord("A") + b % 26) for b in digest[:6])
+        names = {font: "BaseFont", cid_font: "BaseFont", descriptor: "FontName"}
+        changes.append((file, smaller, names, tag))
+
+    for file, smaller, names, tag in changes:
+        doc.update_stream(file, smaller)
+        doc.xref_set_key(file, "Length1", str(len(smaller)))
+        for xref, key in names.items():
+            # Read with its #20 escapes decoded, but only written with them.
+            name = doc.xref_get_key(xref, key)[1].removeprefix("/")
+            name = re.sub(
+                rb"[^A-Za-z0-9._+-]",
+                lambda c: b"#%02X" % c.group()[0],
+                name.encode(),
+            ).decode()
+            doc.xref_set_key(xref, key, f"/{tag}+{name}")
+
+
 def process_pdf(
     model: Any, processor: Any, device: Any, inp: Path, out: Path
 ) -> None:
-    """Render → OCR → write a new PDF with a replaced text layer.
+    """Render → OCR → write a new PDF with an added hidden text layer.
+
+    Nothing is removed: a hidden text layer the input has stays beside the
+    new one. The new text is a list of lines in the page's corner, not
+    placed over the words, so finding a word's position and selecting text
+    on the page still depend on the old layer.
+
     Progress goes to stderr in the format the worker's stderr-progress
     parser already understands. Outlines/bookmarks are added by the
     Phase C outline worker after this PDF is uploaded.
@@ -269,6 +386,8 @@ def process_pdf(
         sys.stderr.write("olmocr_runner: the PDF has no pages\n")
         sys.exit(1)
 
+    first_new_xref = doc.xref_length()
+    written: list[int] = []
     failed: list[int] = []
     first_error = ""
     for idx in range(num):
@@ -304,7 +423,11 @@ def process_pdf(
                 y += 2
             except Exception:
                 continue
-        tw.write_text(page, opacity=0)
+        # Mode 3 is how PDF marks hidden text. `ocrmypdf --redo-ocr` strips
+        # text in that mode only, and would keep text with opacity 0.
+        tw.write_text(page, render_mode=3)
+        if y > 10:
+            written.append(idx)
 
     if len(failed) == num:
         doc.close()
@@ -314,6 +437,17 @@ def process_pdf(
         )
         sys.exit(1)
 
+    if written:
+        try:
+            _subset_new_fonts(doc, written, first_new_xref)
+        except Exception as e:
+            # A larger file is better than losing hours of OCR.
+            reason = " ".join(f"{type(e).__name__}: {e}".split())
+            sys.stderr.write(
+                f"olmocr_runner: saving with whole fonts, "
+                f"subsetting failed: {reason}\n"
+            )
+            sys.stderr.flush()
     doc.save(str(out), garbage=4, deflate=True)
     doc.close()
     if failed:
