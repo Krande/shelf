@@ -58,6 +58,7 @@ from ..services import extraction, queue, resolve, storage, uploads
 from ..services.audit import AuditAction, item_label, record, record_read
 from ..services.storage import attachment_storage_key
 from .attachments import reload_attachment, resolve_version, stored_size_or_error
+from .collections import lock_tree
 from .items import _SNIPPET_PAD, ScopeQuery, SearchScope, _escape_ilike, _parse_search
 from .standards import (
     LinkRevisionRequest,
@@ -240,6 +241,20 @@ async def _collection_subtree(
         select(Collection.id).where(Collection.parent_id == base.c.id)
     )
     return {row[0] for row in (await db.execute(select(walk.c.id))).all()}
+
+
+async def _enforce_delete_scope(
+    db: AsyncSession, auth: TokenAuth, collection_id: uuid.UUID
+) -> None:
+    """A collection-scoped token must cover the collection and everything
+    nested below it, since deleting it deletes all of that."""
+    allowed = await _effective_allowed_collection_ids(db, auth.token)
+    if allowed is not None and not (
+        await _collection_subtree(db, collection_id) <= allowed
+    ):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "Token cannot delete that collection"
+        )
 
 
 def _filed_in(collection_ids: set[uuid.UUID]) -> ColumnElement[bool]:
@@ -467,21 +482,19 @@ def _build_paths(
     """Compute the " / "-joined ancestor chain for each collection,
     using only the in-memory list (no extra round trips). When a parent
     isn't in the list — e.g. a token-scoped client only sees descendants
-    of an allowed collection — the walk stops at the missing ancestor."""
+    of an allowed collection — the walk stops at the missing ancestor. In
+    a loop it stops before the first collection it would repeat."""
     by_id = {c.id: c for c in collections}
     paths: dict[uuid.UUID, str] = {}
-
-    def resolve(coll: Collection) -> str:
-        if coll.id in paths:
-            return paths[coll.id]
-        if coll.parent_id is None or coll.parent_id not in by_id:
-            paths[coll.id] = coll.name
-        else:
-            paths[coll.id] = resolve(by_id[coll.parent_id]) + " / " + coll.name
-        return paths[coll.id]
-
     for coll in collections:
-        resolve(coll)
+        chain: list[str] = []
+        seen: set[uuid.UUID] = set()
+        cursor: Collection | None = coll
+        while cursor is not None and cursor.id not in seen:
+            seen.add(cursor.id)
+            chain.append(cursor.name)
+            cursor = by_id.get(cursor.parent_id) if cursor.parent_id else None
+        paths[coll.id] = " / ".join(reversed(chain))
     return paths
 
 
@@ -655,7 +668,9 @@ async def create_collection(
     # response, so a small targeted walk beats reloading the whole tree.
     chain: list[str] = [coll.name]
     cursor_parent_id = coll.parent_id
-    while cursor_parent_id is not None:
+    seen = {coll.id}
+    while cursor_parent_id is not None and cursor_parent_id not in seen:
+        seen.add(cursor_parent_id)
         ancestor = await db.get(Collection, cursor_parent_id)
         if ancestor is None or (allowed is not None and ancestor.id not in allowed):
             break
@@ -696,13 +711,14 @@ async def delete_collection(
     space = await _visible_space(
         db, auth, coll.space_id, label="Collection not found"
     )
-    allowed = await _effective_allowed_collection_ids(db, auth.token)
-    if allowed is not None and not await _collection_subtree(db, coll.id) <= allowed:
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, "Token cannot delete that collection"
-        )
+    # Before the role check, whose answer can name the space, and again once
+    # the tree is locked: a move that committed while this waited may have put
+    # a folder below this one that the token doesn't cover.
+    await _enforce_delete_scope(db, auth, coll.id)
     await require_space_role(db, space, auth.user.id, SPACE_ROLE_EDITOR)
 
+    await lock_tree(db, coll)
+    await _enforce_delete_scope(db, auth, coll.id)
     space_id = coll.space_id
     parent_id = coll.parent_id
     record(

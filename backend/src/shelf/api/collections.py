@@ -147,6 +147,31 @@ async def _siblings(
     return list((await db.execute(stmt)).scalars().all())
 
 
+async def lock_tree(db: AsyncSession, coll: Collection) -> None:
+    """Make changes to one space's tree take turns, until commit.
+
+    Whether a move is allowed depends on where every folder above the new
+    parent is, so two moves that check at once can both pass and leave a
+    loop. The second one waits here instead, and then has to look at what
+    the first one left: ``coll`` was loaded before the lock and is read
+    again. Load any other folder after calling this, not before.
+
+    NO KEY, so adding rows that reference the space doesn't wait.
+    """
+    await db.execute(
+        select(Space.id)
+        .where(Space.id == coll.space_id)
+        .with_for_update(key_share=True)
+    )
+    fresh = await db.execute(
+        select(Collection)
+        .where(Collection.id == coll.id)
+        .execution_options(populate_existing=True)
+    )
+    if fresh.scalar_one_or_none() is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Collection not found")
+
+
 async def _collection_name(
     db: AsyncSession, collection_id: uuid.UUID | None
 ) -> str | None:
@@ -290,6 +315,10 @@ async def update_collection(
 ) -> Collection:
     coll = await _resolve_collection(db, user, collection_id, SPACE_ROLE_EDITOR)
     provided = payload.model_fields_set
+    reordering = "position" in provided and payload.position is not None
+    if "parent_id" in provided or reordering:
+        # Before anything is assigned: it reads the folder again.
+        await lock_tree(db, coll)
     # What the audit entry says changed: old -> new for the name and the
     # parent, just the field name for long text, lists and position.
     changes: dict[str, object] = {}
@@ -324,7 +353,6 @@ async def update_collection(
     # - position only → reorder within current parent.
     # - both → move to position N under new parent.
     reparenting = "parent_id" in provided and payload.parent_id != coll.parent_id
-    reordering = "position" in provided and payload.position is not None
 
     if reparenting:
         new_parent_id = payload.parent_id
@@ -341,9 +369,12 @@ async def update_collection(
                     "Parent collection lives in a different space",
                 )
             # Cycle check: walk up the new parent's ancestors and refuse
-            # if we land back on coll.
+            # if we land back on coll. A loop further up that coll isn't
+            # part of never reaches a root, so stop where it repeats.
             ancestor: Collection | None = parent
-            while ancestor is not None:
+            seen: set[uuid.UUID] = set()
+            while ancestor is not None and ancestor.id not in seen:
+                seen.add(ancestor.id)
                 if ancestor.id == coll.id:
                     raise HTTPException(
                         status.HTTP_400_BAD_REQUEST,
@@ -422,6 +453,8 @@ async def delete_collection(
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> None:
     coll = await _resolve_collection(db, user, collection_id, SPACE_ROLE_EDITOR)
+    # A move may be relying on this folder or renumbering its siblings.
+    await lock_tree(db, coll)
     space_id = coll.space_id
     parent_id = coll.parent_id
     record(

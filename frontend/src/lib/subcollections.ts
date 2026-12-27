@@ -48,8 +48,12 @@ export function buildSubcollectionGroups(
   }
 
   const out: SubcollectionGroup[] = [];
+  // Only matters for a malformed cycle, which would never bottom out.
+  const seen = new Set([rootId]);
   function walk(parentId: string, path: string[]): void {
     for (const child of byParent.get(parentId) ?? []) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
       const here = [...path, child.name];
       const mine = itemsByCollection.get(child.id) ?? [];
       if (mine.length > 0) {

@@ -161,7 +161,9 @@ def _descendant_collection_ids(
     """Every collection below this one, to any depth.
 
     A recursive CTE rather than a walk in Python: the depth is unbounded
-    and a nested tree would otherwise cost a round trip per level.
+    and a nested tree would otherwise cost a round trip per level. UNION
+    rather than UNION ALL: nothing in the schema rules out a cycle, and
+    only dropping the rows already found makes the query end on one.
     """
     top = (
         select(Collection.id.label("id"))
@@ -169,7 +171,7 @@ def _descendant_collection_ids(
         .cte("descendant_collections", recursive=True)
     )
     child = aliased(Collection)
-    top = top.union_all(
+    top = top.union(
         select(child.id).join(top, child.parent_id == top.c.id)
     )
     return select(top.c.id)
