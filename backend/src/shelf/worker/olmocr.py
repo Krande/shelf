@@ -133,13 +133,17 @@ async def olmocr_attachment(attachment_id: str | uuid.UUID) -> None:
 
     new_key = storage.derived_key(att.storage_key, "ocr")
     await _put_body(new_key, new_body)
-    await db.insert_derivation(
+    stored = await db.insert_derivation(
         aid,
         kind="ocr",
         storage_key=new_key,
         parent_storage_key=parent_key,
         engine=_engine_label(),
     )
+    if stored is None:
+        await storage.delete_objects([new_key])
+        log.info("ocr-gpu result discarded for %s; cancelled while storing", aid)
+        return
 
     now = datetime.now(UTC)
     await db.upsert_processing(

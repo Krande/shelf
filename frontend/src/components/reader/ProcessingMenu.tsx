@@ -24,6 +24,7 @@ import {
   type ProcessingRow,
   type ProcessingStatus,
 } from "@/api/processing";
+import { errorText } from "@/api/client";
 
 const ACTIVE: ProcessingStatus[] = ["queued", "running"];
 
@@ -104,13 +105,13 @@ export default function ProcessingMenu({
     mutationFn: () => restoreOriginal(attachmentId),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["processing"] });
-      // Force the reader to refetch the PDF body — the storage key
-      // is unchanged but the bytes are different, so the stale
-      // pdf.js doc is no good. The simplest reliable hammer is a
-      // hard reload; refining to a query-key-invalidation only the
-      // reader listens for is a follow-up.
+      // The open pdf.js document is the copy that was just removed, and
+      // page text and sizes are kept from it. A reload drops all of it;
+      // the reader drops a ?version= that no longer exists.
       window.location.reload();
     },
+    onError: (e) =>
+      window.alert(`Could not restore the original: ${errorText(e)}`),
   });
 
   // Outside-click closes the menu.
@@ -319,19 +320,20 @@ export default function ProcessingMenu({
             onClick={() => {
               if (
                 window.confirm(
-                  "Restore the originally uploaded PDF? Any OCR or other " +
-                    "rewrites this worker has done will be discarded. The " +
-                    "row's processing status will reset to untouched.",
+                  "Go back to the file as uploaded? The OCR copy and the " +
+                    "generated table of contents are removed for everyone. " +
+                    "A scan can't be searched until OCR is run again. " +
+                    "Highlights and notes stay.",
                 )
               ) {
                 restore.mutate();
               }
             }}
-            disabled={restore.isPending || !data?.original_preserved_at}
+            disabled={restore.isPending || !data?.can_restore_original}
             title={
-              data?.original_preserved_at
-                ? "Replace the live PDF with the original upload"
-                : "No original snapshot exists for this attachment yet"
+              data?.can_restore_original
+                ? "Remove the OCR copy and the generated table of contents"
+                : "Already shown as uploaded"
             }
             className="flex w-full items-center gap-2 border-t px-3 py-2 text-left text-xs hover:opacity-80 disabled:opacity-50"
             style={{

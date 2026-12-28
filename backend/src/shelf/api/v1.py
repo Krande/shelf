@@ -1075,10 +1075,7 @@ async def uploads_complete(
 
     if att.uploaded_at is None:
         size = await stored_size_or_error(att)
-        # No `.original` snapshot on this route, as for /api/v1/upload.
-        await uploads.finish_upload(
-            db, auth.user, att.id, size, via="api", keep_original=False
-        )
+        await uploads.finish_upload(db, auth.user, att.id, size, via="api")
         att = await reload_attachment(db, att.id)
     elif verify:
         # The bucket's size over the recorded one, in the answer only.

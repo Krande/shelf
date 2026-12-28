@@ -115,7 +115,8 @@ class WorkerDB(Protocol):
         clear: list[str] | None = None,
     ) -> None:
         """Partial UPSERT. Keys present in ``fields`` are written;
-        column names listed in ``clear`` are forced to NULL."""
+        column names listed in ``clear`` are forced to NULL. A cancelled
+        job stays cancelled (``services.processing_state``)."""
         ...
 
     async def insert_derivation(
@@ -125,9 +126,11 @@ class WorkerDB(Protocol):
         storage_key: str,
         parent_storage_key: str,
         engine: str,
-    ) -> DerivationDTO:
+    ) -> DerivationDTO | None:
         """Append a derivation row pointing at a freshly-written
-        derived PDF. Returns the row so the caller can log it."""
+        derived PDF. Returns the row so the caller can log it, or None
+        when the job was cancelled meanwhile: no row was added, and the
+        caller deletes the object."""
         ...
 
     async def latest_derivation(
@@ -224,34 +227,16 @@ class SqlBackend:
         fields: dict[str, Any] | None = None,
         clear: list[str] | None = None,
     ) -> None:
-        from datetime import UTC
-        from datetime import datetime as _dt
-
-        from sqlalchemy.dialects.postgresql import insert as pg_insert
-
         from ..db import session_factory
-        from ..models import AttachmentProcessing
+        from ..services import processing_state
 
         merged: dict[str, Any] = dict(fields or {})
         for c in clear or []:
             merged[c] = None
         if not merged:
             return
-        now = _dt.now(UTC)
         async with session_factory() as db:
-            await db.execute(
-                pg_insert(AttachmentProcessing)
-                .values(
-                    attachment_id=aid,
-                    created_at=now,
-                    updated_at=now,
-                    **merged,
-                )
-                .on_conflict_do_update(
-                    index_elements=[AttachmentProcessing.attachment_id],
-                    set_={**merged, "updated_at": now},
-                )
-            )
+            await processing_state.write_worker_fields(db, aid, merged)
             await db.commit()
 
     async def insert_derivation(
@@ -261,12 +246,13 @@ class SqlBackend:
         storage_key: str,
         parent_storage_key: str,
         engine: str,
-    ) -> DerivationDTO:
+    ) -> DerivationDTO | None:
         from datetime import UTC
         from datetime import datetime as _dt
 
         from ..db import session_factory
         from ..models import AttachmentDerivation
+        from ..services import processing_state
 
         now = _dt.now(UTC)
         row = AttachmentDerivation(
@@ -278,6 +264,8 @@ class SqlBackend:
             created_at=now,
         )
         async with session_factory() as db:
+            if not await processing_state.may_store_copy(db, aid, kind):
+                return None
             db.add(row)
             await db.commit()
             await db.refresh(row)
@@ -424,7 +412,7 @@ class HttpBackend:
         storage_key: str,
         parent_storage_key: str,
         engine: str,
-    ) -> DerivationDTO:
+    ) -> DerivationDTO | None:
         import httpx
 
         async with httpx.AsyncClient(timeout=self._timeout) as c:
@@ -438,6 +426,8 @@ class HttpBackend:
                     "engine": engine,
                 },
             )
+        if r.status_code == 409:
+            return None
         r.raise_for_status()
         return _derivation_from_json(r.json())
 

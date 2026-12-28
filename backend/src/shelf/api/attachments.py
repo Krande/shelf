@@ -26,7 +26,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth.deps import get_current_user
@@ -179,7 +179,8 @@ class AttachmentProcessingResponse(BaseModel):
     convert_engine: str | None = None
     convert_completed_at: datetime | None = None
     convert_error: str | None = None
-    original_preserved_at: datetime | None = None
+    # Whether "Restore original" has something to undo.
+    can_restore_original: bool = False
     progress_done: int | None = None
     progress_total: int | None = None
 
@@ -350,6 +351,10 @@ async def resolve_version(
 # over a converted upload starts from its rendering, so either one is the
 # better copy. The worker API refuses any kind not listed here.
 DERIVATION_KINDS = ("outline", "ocr", conversion.CONVERT_KIND)
+
+# The copies "Restore original" deletes. Not ``convert``: a converted upload
+# has no other PDF.
+REMOVABLE_KINDS = ("outline", "ocr")
 
 
 async def current_versions(
@@ -667,8 +672,22 @@ async def get_processing(
     att = await _resolve_attachment(db, user, attachment_id)
     proc = await db.get(AttachmentProcessing, att.id)
     if proc is None:
-        return AttachmentProcessingResponse(attachment_id=att.id)
-    return AttachmentProcessingResponse.model_validate(proc)
+        out = AttachmentProcessingResponse(attachment_id=att.id)
+    else:
+        out = AttachmentProcessingResponse.model_validate(proc)
+    out.can_restore_original = (
+        proc is not None and proc.original_preserved_at is not None
+    ) or bool(
+        await db.scalar(
+            select(
+                exists().where(
+                    AttachmentDerivation.attachment_id == att.id,
+                    AttachmentDerivation.kind.in_(REMOVABLE_KINDS),
+                )
+            )
+        )
+    )
+    return out
 
 
 async def stored_size_or_error(att: Attachment) -> int:

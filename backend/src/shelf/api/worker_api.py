@@ -30,13 +30,12 @@ endpoint refuses to issue these; operators provision them via
 """
 
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth.tokens import require_worker_token
@@ -47,7 +46,7 @@ from ..models import (
     AttachmentDerivation,
     AttachmentProcessing,
 )
-from ..services import issue_reporting, storage
+from ..services import issue_reporting, processing_state, storage
 from ..services.failure_report import MESSAGE_CAP, STACK_CAP, FailureReport
 from .attachments import DERIVATION_KINDS
 
@@ -201,7 +200,8 @@ async def upsert_processing(
     Only fields explicitly present in the JSON are written; any
     field listed in ``clear`` is forced to NULL even if also passed
     as a value (clear wins). The attachment must exist (FK) but the
-    processing row may not — we'll create it.
+    processing row may not — we'll create it. A cancelled job stays
+    cancelled: the answer shows the row as it is.
     """
     att = await db.get(Attachment, attachment_id)
     if att is None:
@@ -231,22 +231,7 @@ async def upsert_processing(
             )
         return existing
 
-    now = datetime.now(UTC)  # row-level created_at/updated_at
-    values = {
-        "attachment_id": attachment_id,
-        "created_at": now,
-        "updated_at": now,
-        **fields,
-    }
-    update = {**fields, "updated_at": now}
-    await db.execute(
-        pg_insert(AttachmentProcessing)
-        .values(**values)
-        .on_conflict_do_update(
-            index_elements=[AttachmentProcessing.attachment_id],
-            set_=update,
-        )
-    )
+    await processing_state.write_worker_fields(db, attachment_id, fields)
     await db.commit()
 
     proc = await db.get(AttachmentProcessing, attachment_id)
@@ -329,13 +314,18 @@ async def create_derivation(
 ) -> AttachmentDerivation:
     """Insert a derivation row pointing at a freshly-written derived
     PDF. The blob itself is uploaded by the worker via S3 directly;
-    this endpoint only persists the lineage record."""
+    this endpoint only persists the lineage record. 409 when the job was
+    cancelled meanwhile; the worker then deletes the blob."""
     att = await db.get(Attachment, attachment_id)
     if att is None:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "Attachment not found"
         )
     _check_derivation(att, payload)
+    if not await processing_state.may_store_copy(db, attachment_id, payload.kind):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"The {payload.kind} job was cancelled"
+        )
     row = AttachmentDerivation(
         attachment_id=attachment_id,
         kind=payload.kind,

@@ -86,7 +86,9 @@ export interface ProcessingRow {
   outline_status: ProcessingStatus;
   outline_engine: string | null;
   outline_completed_at: string | null;
-  original_preserved_at: string | null;
+  /** There is an OCR or outline copy, or a preserved original, for
+   *  "Restore original" to undo. */
+  can_restore_original: boolean;
   progress_done: number | null;
   progress_total: number | null;
 }
