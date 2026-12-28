@@ -6,8 +6,9 @@ do with it and returns the job for the caller to dispatch after its
 commit. A PDF goes straight to extraction;
 anything ``services.conversion`` can render goes to the convert worker
 first, which chains into extraction once the PDF exists. The row's
-`extraction_status` is the durable trigger — if NATS isn't reachable
-the worker can still pick the row up later from the database.
+`extraction_status` records that the work is due, but workers only act
+on messages: if NATS isn't reachable the row stays `pending` until a
+rescan or the backfill script publishes its job again.
 """
 
 from datetime import UTC, datetime

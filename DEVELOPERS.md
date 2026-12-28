@@ -266,8 +266,9 @@ become a crash loop. Configuration faults are not retried.
 an outage takes an instance out of rotation rather than restarting it.
 Its `queue` field reports NATS (`connected`, `idle` before the first
 publish, `unreachable`, or `disabled`) without connecting. An unreachable
-queue makes `status` read `degraded` but still answers 200: job state lives
-on the database row, so the instance keeps serving and the jobs wait.
+queue makes `status` read `degraded` but still answers 200: the instance keeps
+serving, and the rows record which jobs are due. Those jobs were not sent, and
+nothing sends them when the queue is back; see [Background workers](#background-workers).
 
 Set `SHELF_PREFLIGHT_ENABLED=false` to start without them (the dev-login
 check still runs).
@@ -474,7 +475,7 @@ rewritten; keys are stored per row, so both layouts coexist.
 
 ## Background workers
 
-Jobs go to NATS JetStream and are consumed by `python -m shelf.worker`, running from the same image as the API. Job state also lives on the database row, so a worker being down delays work rather than losing it.
+Jobs go to NATS JetStream and are consumed by `python -m shelf.worker`, running from the same image as the API. Waiting jobs stay in the queue, so a worker being down delays work rather than losing it. Job state also lives on the database row, but a worker only acts on messages: a row whose message is lost or was never sent isn't picked up by itself.
 
 `pixi run up` starts NATS and a worker alongside the API and the SPA, so a local
 stack processes uploads end-to-end: upload a PDF (or a Word file, a deck, a
@@ -510,9 +511,15 @@ all via `pixi run up --no-worker`.
 
 Anything uploaded while no queue was running has a row but no message, so
 nothing ever told the worker about it. `pixi run up` re-publishes those on every
-start (idempotent — WorkQueue retention drops the duplicate once acked), and
-`pixi run backfill-extract` does the same by hand. A PDF stuck at
+start, and `pixi run backfill-extract` does the same by hand. A file whose job is
+still waiting in the queue then gets a second one and is processed twice (a
+conversion or OCR stores a second copy), so run it when no jobs wait. A PDF stuck at
 `extraction_status = 'pending'` with no worker running is exactly this case.
+
+If the NATS server loses its data (storage lost, stream or consumer deleted), the
+API and the workers make the stream and the consumers again by themselves and
+new jobs run. The jobs that were waiting in the lost stream are not sent again:
+their rows stay `queued` (`pending` for extraction).
 
 - **CPU tier** — text extraction, PDF quality scoring, Tesseract OCR, outline generation (a PyMuPDF font heuristic). Runs anywhere.
 - **GPU tier** — olmOCR for documents the CPU tier scores as poor. Built separately from `Dockerfile.gpu` (`pixi run gpu-image-build`) because it pulls a multi-GB Torch/CUDA stack.
