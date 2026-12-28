@@ -7,6 +7,7 @@ the contract: a dependency that is merely slow must not be treated as
 misconfigured.
 """
 
+import asyncio
 from typing import Any
 
 import httpx
@@ -321,6 +322,116 @@ async def test_dev_login_refused_even_with_preflight_disabled(
     with pytest.raises(preflight.PreflightError, match="dev_login_enabled"):
         async with app.router.lifespan_context(app):
             pass
+
+
+# ── configuration checks at startup ──────────────────────────────────────────
+
+LOCAL = "http://localhost:8000"
+PUBLIC = "https://app.example.com"
+BUILT_IN = preflight.DEV_SESSION_SECRET
+EMPTY = ""
+BLANK = " "
+OWN = "0" * 64
+
+STARTS = None
+DEV_LOGIN_REFUSED = "SHELF_DEV_LOGIN_ENABLED"
+SECRET_REFUSED = "SHELF_SESSION_SECRET_KEY"
+
+
+@pytest.mark.parametrize(
+    ("checks_on", "dev_login", "url", "secret", "expected"),
+    [
+        (True, True, LOCAL, BUILT_IN, STARTS),
+        (True, True, LOCAL, EMPTY, STARTS),
+        (True, True, LOCAL, BLANK, STARTS),
+        (True, True, LOCAL, OWN, STARTS),
+        (True, True, PUBLIC, BUILT_IN, DEV_LOGIN_REFUSED),
+        (True, True, PUBLIC, EMPTY, DEV_LOGIN_REFUSED),
+        (True, True, PUBLIC, BLANK, DEV_LOGIN_REFUSED),
+        (True, True, PUBLIC, OWN, DEV_LOGIN_REFUSED),
+        (True, False, LOCAL, BUILT_IN, SECRET_REFUSED),
+        (True, False, LOCAL, EMPTY, SECRET_REFUSED),
+        (True, False, LOCAL, BLANK, SECRET_REFUSED),
+        (True, False, LOCAL, OWN, STARTS),
+        (True, False, PUBLIC, BUILT_IN, SECRET_REFUSED),
+        (True, False, PUBLIC, EMPTY, SECRET_REFUSED),
+        (True, False, PUBLIC, BLANK, SECRET_REFUSED),
+        (True, False, PUBLIC, OWN, STARTS),
+        (False, True, LOCAL, BUILT_IN, STARTS),
+        (False, True, LOCAL, EMPTY, STARTS),
+        (False, True, LOCAL, BLANK, STARTS),
+        (False, True, LOCAL, OWN, STARTS),
+        (False, True, PUBLIC, BUILT_IN, DEV_LOGIN_REFUSED),
+        (False, True, PUBLIC, EMPTY, DEV_LOGIN_REFUSED),
+        (False, True, PUBLIC, BLANK, DEV_LOGIN_REFUSED),
+        (False, True, PUBLIC, OWN, DEV_LOGIN_REFUSED),
+        (False, False, LOCAL, BUILT_IN, STARTS),
+        (False, False, LOCAL, EMPTY, STARTS),
+        (False, False, LOCAL, BLANK, STARTS),
+        (False, False, LOCAL, OWN, STARTS),
+        (False, False, PUBLIC, BUILT_IN, SECRET_REFUSED),
+        (False, False, PUBLIC, EMPTY, SECRET_REFUSED),
+        (False, False, PUBLIC, BLANK, SECRET_REFUSED),
+        (False, False, PUBLIC, OWN, STARTS),
+    ],
+)
+async def test_startup_with_each_security_setting(
+    monkeypatch: pytest.MonkeyPatch,
+    checks_on: bool,
+    dev_login: bool,
+    url: str,
+    secret: str,
+    expected: str | None,
+) -> None:
+    """Start the app through its lifespan. Only the dependency checks are
+    stubbed; a refusal must come before any of them is waited for."""
+    from shelf.main import app
+    from shelf.services import issue_reporting
+
+    dependencies = ("database", "object-store", "browser-upload", "oidc")
+    reached: list[str] = []
+
+    def stub(name: str) -> preflight.Check:
+        async def check() -> str:
+            reached.append(name)
+            return "stubbed"
+
+        return check
+
+    async def no_posts() -> None:
+        pass
+
+    monkeypatch.setattr(
+        preflight,
+        "STARTUP_CHECKS",
+        tuple(
+            (name, stub(name) if name in dependencies else check)
+            for name, check in preflight.STARTUP_CHECKS
+        ),
+    )
+    # Not a check: the background poster would read the database.
+    monkeypatch.setattr(
+        issue_reporting,
+        "start_poster",
+        lambda: (asyncio.Event(), asyncio.create_task(no_posts())),
+    )
+    monkeypatch.setattr(settings, "preflight_enabled", checks_on)
+    monkeypatch.setattr(settings, "dev_login_enabled", dev_login)
+    monkeypatch.setattr(settings, "public_base_url", url)
+    monkeypatch.setattr(settings, "session_secret_key", secret)
+
+    if expected is None:
+        async with app.router.lifespan_context(app):
+            pass
+        assert reached == (list(dependencies) if checks_on else [])
+    else:
+        with pytest.raises(preflight.PreflightError, match=expected) as err:
+            async with app.router.lifespan_context(app):
+                pass
+        # An empty or blank value is in any message, so only these can leak.
+        if secret in (BUILT_IN, OWN):
+            assert secret not in str(err.value)
+        assert reached == []
 
 
 # ── retry policy ─────────────────────────────────────────────────────────────

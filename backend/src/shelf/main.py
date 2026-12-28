@@ -40,7 +40,6 @@ from .failure_capture import FailureCaptureMiddleware
 from .frame_ancestors import FrameAncestorsMiddleware
 from .preflight import (
     PreflightError,
-    check_dev_login,
     run_readiness_checks,
     run_startup_checks,
 )
@@ -59,13 +58,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     diagnose than one that serves 200s and fails in a browser.
     """
     try:
-        if settings.preflight_enabled:
-            await run_startup_checks()
-        else:
-            # Configuration only, no dependency to wait on: turning the
-            # dependency checks off must not also allow dev login on a
-            # public host.
-            await check_dev_login()
+        # Runs its configuration checks even with preflight_enabled off.
+        await run_startup_checks()
     except PreflightError as exc:
         logger.error("preflight failed: %s", exc)
         raise
