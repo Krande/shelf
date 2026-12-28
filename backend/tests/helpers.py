@@ -5,13 +5,17 @@ instead; the older copies are left alone rather than churned, since
 they're doing no harm.
 """
 
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
+import obstore
 import pytest
 from httpx import AsyncClient
 
+from shelf.db import session_factory
+from shelf.models import Attachment
 from shelf.services import storage
 
 
@@ -70,6 +74,19 @@ def serve_objects(
 
     monkeypatch.setattr(storage, "stream_object", fake_stream)
     monkeypatch.setattr(storage, "read_object", read)
+
+
+async def store_upload(
+    attachment_id: str | uuid.UUID, body: bytes = b"%PDF-1.4\n%%EOF\n"
+) -> str:
+    """Put a registered attachment's bytes in the store, as the client's
+    PUT to the presigned URL does. Returns the storage key."""
+    async with session_factory() as db:
+        row = await db.get(Attachment, uuid.UUID(str(attachment_id)))
+        assert row is not None
+        key = row.storage_key
+    await obstore.put_async(storage.get_store(), key, body)
+    return key
 
 
 async def get_me(client: AsyncClient) -> dict[str, Any]:

@@ -2,8 +2,10 @@
 
 Collections form a tree inside a Space via parent_id. Items can belong
 to many collections — the join table is `item_collections`. The set of
-collections an item belongs to is exposed on the item response and
-managed via PUT /api/items/{id}/collections.
+collections an item belongs to is exposed on the item response. PUT and
+DELETE /api/items/{id}/collections/{collection_id} add and remove one of
+them; PUT /api/items/{id}/collections replaces them all, so a caller
+whose list is out of date undoes what others filed in between.
 
 Sibling order is dense within (space_id, parent_id) — the API renumbers
 on insert and move so positions always match what the rail renders.
@@ -16,6 +18,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth.deps import get_current_user
@@ -142,6 +145,31 @@ async def _siblings(
     else:
         stmt = stmt.where(Collection.parent_id == parent_id)
     return list((await db.execute(stmt)).scalars().all())
+
+
+async def lock_tree(db: AsyncSession, coll: Collection) -> None:
+    """Make changes to one space's tree take turns, until commit.
+
+    Whether a move is allowed depends on where every folder above the new
+    parent is, so two moves that check at once can both pass and leave a
+    loop. The second one waits here instead, and then has to look at what
+    the first one left: ``coll`` was loaded before the lock and is read
+    again. Load any other folder after calling this, not before.
+
+    NO KEY, so adding rows that reference the space doesn't wait.
+    """
+    await db.execute(
+        select(Space.id)
+        .where(Space.id == coll.space_id)
+        .with_for_update(key_share=True)
+    )
+    fresh = await db.execute(
+        select(Collection)
+        .where(Collection.id == coll.id)
+        .execution_options(populate_existing=True)
+    )
+    if fresh.scalar_one_or_none() is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Collection not found")
 
 
 async def _collection_name(
@@ -287,6 +315,10 @@ async def update_collection(
 ) -> Collection:
     coll = await _resolve_collection(db, user, collection_id, SPACE_ROLE_EDITOR)
     provided = payload.model_fields_set
+    reordering = "position" in provided and payload.position is not None
+    if "parent_id" in provided or reordering:
+        # Before anything is assigned: it reads the folder again.
+        await lock_tree(db, coll)
     # What the audit entry says changed: old -> new for the name and the
     # parent, just the field name for long text, lists and position.
     changes: dict[str, object] = {}
@@ -321,7 +353,6 @@ async def update_collection(
     # - position only → reorder within current parent.
     # - both → move to position N under new parent.
     reparenting = "parent_id" in provided and payload.parent_id != coll.parent_id
-    reordering = "position" in provided and payload.position is not None
 
     if reparenting:
         new_parent_id = payload.parent_id
@@ -338,9 +369,12 @@ async def update_collection(
                     "Parent collection lives in a different space",
                 )
             # Cycle check: walk up the new parent's ancestors and refuse
-            # if we land back on coll.
+            # if we land back on coll. A loop further up that coll isn't
+            # part of never reaches a root, so stop where it repeats.
             ancestor: Collection | None = parent
-            while ancestor is not None:
+            seen: set[uuid.UUID] = set()
+            while ancestor is not None and ancestor.id not in seen:
+                seen.add(ancestor.id)
                 if ancestor.id == coll.id:
                     raise HTTPException(
                         status.HTTP_400_BAD_REQUEST,
@@ -419,6 +453,8 @@ async def delete_collection(
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> None:
     coll = await _resolve_collection(db, user, collection_id, SPACE_ROLE_EDITOR)
+    # A move may be relying on this folder or renumbering its siblings.
+    await lock_tree(db, coll)
     space_id = coll.space_id
     parent_id = coll.parent_id
     record(
@@ -502,3 +538,88 @@ async def set_item_collections(
         )
     await db.commit()
     return sorted(requested)
+
+
+async def _resolve_membership(
+    db: AsyncSession,
+    user: User,
+    item_id: uuid.UUID,
+    collection_id: uuid.UUID,
+) -> tuple[Item, Collection]:
+    """An item and a collection of its space, both writable by the user."""
+    item = await _resolve_item(db, user, item_id, SPACE_ROLE_EDITOR)
+    coll = await _resolve_collection(db, user, collection_id, SPACE_ROLE_EDITOR)
+    if coll.space_id != item.space_id:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "Collection lives in a different space than the item",
+        )
+    return item, coll
+
+
+@router.put(
+    "/api/items/{item_id}/collections/{collection_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def add_item_to_collection(
+    item_id: uuid.UUID,
+    collection_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> None:
+    """File the item in one more collection, whatever others it is in.
+    Already being there is a success."""
+    item, coll = await _resolve_membership(db, user, item_id, collection_id)
+    added = await db.scalar(
+        pg_insert(ItemCollection)
+        .values(item_id=item.id, collection_id=coll.id)
+        .on_conflict_do_nothing()
+        .returning(ItemCollection.item_id)
+    )
+    if added is not None:
+        record(
+            db,
+            user,
+            AuditAction.item_collections,
+            space_id=item.space_id,
+            target_type="item",
+            target_id=item.id,
+            label=item_label(item),
+            details={"added": [coll.name], "removed": []},
+        )
+    await db.commit()
+
+
+@router.delete(
+    "/api/items/{item_id}/collections/{collection_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def remove_item_from_collection(
+    item_id: uuid.UUID,
+    collection_id: uuid.UUID,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> None:
+    """Take the item out of one collection and leave it in its others.
+    Not being there is a success."""
+    item, coll = await _resolve_membership(db, user, item_id, collection_id)
+    removed = await db.scalar(
+        delete(ItemCollection)
+        .where(
+            ItemCollection.item_id == item.id,
+            ItemCollection.collection_id == coll.id,
+        )
+        .returning(ItemCollection.item_id)
+    )
+    if removed is not None:
+        record(
+            db,
+            user,
+            AuditAction.item_collections,
+            space_id=item.space_id,
+            target_type="item",
+            target_id=item.id,
+            label=item_label(item),
+            details={"added": [], "removed": [coll.name]},
+        )
+    await db.commit()

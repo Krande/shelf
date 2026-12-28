@@ -1,4 +1,4 @@
-import { apiFetch } from "./client";
+import { ApiError, apiFetch } from "./client";
 
 export interface Attachment {
   id: string;
@@ -140,10 +140,14 @@ export function completeAttachment(id: string): Promise<Attachment> {
   );
 }
 
+/**
+ * Settle uploads that never got confirmed: `finished` counts those whose
+ * file had arrived and are complete now, `deleted` those without a file.
+ */
 export function cleanupOrphanAttachments(
   olderThanMinutes = 60,
-): Promise<{ deleted: number }> {
-  return apiFetch<{ deleted: number }>(
+): Promise<{ deleted: number; finished: number }> {
+  return apiFetch<{ deleted: number; finished: number }>(
     `/api/me/attachments/cleanup-orphans?older_than_minutes=${olderThanMinutes}`,
     { method: "POST" },
   );
@@ -341,6 +345,56 @@ async function downloadPdfsZip(
   return { files };
 }
 
+/** Pauses before each further try of an unanswered /complete. */
+const COMPLETE_RETRY_MS = [500, 1500, 4000];
+
+/**
+ * Confirm an upload, trying again when the request got no answer or a
+ * 5xx. Repeating it is safe: completing twice is a no-op. A 4xx is an
+ * answer and is not retried.
+ */
+async function confirmUpload(id: string): Promise<Attachment> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await completeAttachment(id);
+    } catch (e) {
+      const refused = e instanceof ApiError && e.status < 500;
+      if (refused || attempt >= COMPLETE_RETRY_MS.length) {
+        throw confirmError(e);
+      }
+      await new Promise((r) => setTimeout(r, COMPLETE_RETRY_MS[attempt]));
+    }
+  }
+}
+
+/**
+ * The file is in storage, but its row couldn't be marked uploaded and
+ * stays pending. Don't undo the upload over this: the clean-up of
+ * pending uploads can still finish it.
+ */
+export class UploadUnconfirmedError extends Error {}
+
+/**
+ * Only a 409 says the file isn't there. Any other refusal (session
+ * expired, access withdrawn, row deleted) comes after a PUT that
+ * succeeded, and says nothing against the file.
+ */
+function confirmError(e: unknown): Error {
+  if (e instanceof ApiError && e.status === 409) {
+    return new Error("Upload failed: the file is not in storage", { cause: e });
+  }
+  const reason =
+    e instanceof ApiError
+      ? `${e.status} ${e.message}`.trim()
+      : e instanceof Error
+        ? e.message
+        : String(e);
+  return new UploadUnconfirmedError(
+    `The file arrived, but the upload couldn't be confirmed (${reason})`,
+    { cause: e },
+  );
+}
+
 /**
  * End-to-end upload helper. Three steps:
  *  1. register the attachment (backend mints a presigned PUT URL,
@@ -350,7 +404,9 @@ async function downloadPdfsZip(
  *  3. tell the backend the upload is done so uploaded_at gets stamped
  *
  * On PUT failure the just-registered row is cleaned up so the user
- * doesn't see a phantom attachment.
+ * doesn't see a phantom attachment. When step 3 keeps failing this throws
+ * an UploadUnconfirmedError and leaves the row: the file is in the bucket,
+ * and the clean-up of pending uploads finishes it later.
  */
 export async function uploadAttachment(
   itemId: string,
@@ -385,12 +441,5 @@ export async function uploadAttachment(
     }
     throw e instanceof Error ? e : new Error("Upload failed");
   }
-  // Step 3 is best-effort: a missed completion call leaves the row
-  // looking pending until the next sweep, but the body is already in
-  // the bucket. Don't blow up the visible upload over it.
-  try {
-    return await completeAttachment(attachment.id);
-  } catch {
-    return attachment;
-  }
+  return confirmUpload(attachment.id);
 }

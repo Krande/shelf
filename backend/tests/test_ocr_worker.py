@@ -18,6 +18,8 @@ from obstore.store import MemoryStore
 
 from shelf.services import storage
 
+from .helpers import store_upload
+
 
 @pytest.fixture(autouse=True)
 def memory_store() -> Any:
@@ -47,6 +49,7 @@ async def _make_pdf_attachment(
             json={"filename": "p.pdf", "content_type": "application/pdf"},
         )
     ).json()["attachment"]
+    await store_upload(att["id"])
     await client.post(f"/api/attachments/{att['id']}/complete")
 
     from shelf.db import session_factory
@@ -186,7 +189,7 @@ async def test_ocr_run_returning_none_means_cancelled(
     # mid-flight state.
     async with session_factory() as db:
         now = datetime.now(UTC)
-        db.add(
+        await db.merge(
             AttachmentProcessing(
                 attachment_id=uuid.UUID(att["id"]),
                 ocr_status="running",
@@ -317,7 +320,7 @@ async def test_extract_does_not_loop_after_ocr_done(
             ocr_engine="ocrmypdf",
             ocr_completed_at=now,
         )
-        db.add(proc)
+        await db.merge(proc)
         await db.commit()
 
     await extract_mod.extract_attachment(att["id"])

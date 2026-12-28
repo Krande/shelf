@@ -228,13 +228,31 @@ def ocr_page(
 # ── Top-level: process one PDF end-to-end ───────────────────────────────────
 
 
+def _page_ranges(pages: list[int]) -> str:
+    """Ascending page numbers as ``2, 4-6``: a long run of failures has
+    to stay a short line."""
+    runs: list[list[int]] = []
+    for page in pages:
+        if runs and page == runs[-1][1] + 1:
+            runs[-1][1] = page
+        else:
+            runs.append([page, page])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
 def process_pdf(
     model: Any, processor: Any, device: Any, inp: Path, out: Path
 ) -> None:
     """Render → OCR → write a new PDF with a replaced text layer.
     Progress goes to stderr in the format the worker's stderr-progress
     parser already understands. Outlines/bookmarks are added by the
-    Phase C outline worker after this PDF is uploaded."""
+    Phase C outline worker after this PDF is uploaded.
+
+    A page whose OCR raises keeps its old content and the run goes on;
+    the failed pages are listed on stderr at the end, in a line the
+    worker reads. If no page succeeded there is no result: exits with 1
+    and writes nothing. A page without any text is a success.
+    """
     import fitz
 
     doc = fitz.open(str(inp))
@@ -243,7 +261,14 @@ def process_pdf(
     # pulls progress_total without modification.
     sys.stderr.write(f"Parsing {num} pages with HocrParser\n")
     sys.stderr.flush()
+    if num == 0:
+        # Nothing to OCR, and PyMuPDF can't save a PDF without pages.
+        doc.close()
+        sys.stderr.write("olmocr_runner: the PDF has no pages\n")
+        sys.exit(1)
 
+    failed: list[int] = []
+    first_error = ""
     for idx in range(num):
         page_num = idx + 1
         sys.stderr.write(f"   {page_num} redoing OCR\n")
@@ -258,6 +283,11 @@ def process_pdf(
                 f"   {page_num}: ERROR {type(e).__name__}: {e}\n"
             )
             sys.stderr.flush()
+            failed.append(page_num)
+            # On one line, so that it stays with the summary below.
+            first_error = first_error or " ".join(
+                f"{type(e).__name__}: {e}".split()
+            )
             continue
 
         page = doc[idx]
@@ -274,8 +304,23 @@ def process_pdf(
                 continue
         tw.write_text(page, opacity=0)
 
+    if len(failed) == num:
+        doc.close()
+        sys.stderr.write(
+            f"olmocr_runner: all {num} pages failed; "
+            f"first error: {first_error}\n"
+        )
+        sys.exit(1)
+
     doc.save(str(out), garbage=4, deflate=True)
     doc.close()
+    if failed:
+        # Parsed by shelf.worker.olmocr (_FAILED_PAGES_RE).
+        sys.stderr.write(
+            f"olmocr_runner: {len(failed)} of {num} pages failed: "
+            f"{_page_ranges(failed)}\n"
+        )
+        sys.stderr.flush()
 
 
 def main() -> None:

@@ -25,6 +25,7 @@ from enum import StrEnum
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, Select, and_, case, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,13 +49,14 @@ from ..models import (
     ItemCollection,
     ItemTag,
     Space,
-    SpaceStandardPin,
     StandardRevision,
     Tag,
     User,
 )
 from ..services import storage
 from ..services.audit import AuditAction, item_label, record
+from ..services.edit_merge import merge_edit
+from ..services.pins import effective_pins
 
 router = APIRouter(tags=["items"])
 
@@ -119,9 +121,30 @@ class ItemCreate(BaseModel):
     data: dict[str, Any] = {}
 
 
+class ItemBase(BaseModel):
+    """An item's fields as the client loaded them."""
+
+    item_type: str
+    data: dict[str, Any]
+
+
 class ItemUpdate(BaseModel):
+    """`data` replaces the whole metadata. With `base`, only what differs
+    between the two is written, and a field somebody else has changed
+    since is answered with 409 (see ItemConflict)."""
+
     item_type: str | None = None
     data: dict[str, Any] | None = None
+    base: ItemBase | None = None
+
+
+class ItemConflict(BaseModel):
+    """Nothing was saved. `current` holds what the fields in `fields` are
+    now; a field missing from `current.data` has been removed."""
+
+    detail: str
+    fields: list[str]
+    current: ItemBase
 
 
 class ItemResponse(BaseModel):
@@ -161,7 +184,9 @@ def _descendant_collection_ids(
     """Every collection below this one, to any depth.
 
     A recursive CTE rather than a walk in Python: the depth is unbounded
-    and a nested tree would otherwise cost a round trip per level.
+    and a nested tree would otherwise cost a round trip per level. UNION
+    rather than UNION ALL: nothing in the schema rules out a cycle, and
+    only dropping the rows already found makes the query end on one.
     """
     top = (
         select(Collection.id.label("id"))
@@ -169,7 +194,7 @@ def _descendant_collection_ids(
         .cte("descendant_collections", recursive=True)
     )
     child = aliased(Collection)
-    top = top.union_all(
+    top = top.union(
         select(child.id).join(top, child.parent_id == top.c.id)
     )
     return select(top.c.id)
@@ -270,7 +295,8 @@ class RevisionFilter(StrEnum):
     siblings — a project library that answers "which edition do we build
     to" rather than listing five. `all` reveals them again. Standards the
     space has no pin for are unaffected either way, as are items that
-    aren't revisions of anything.
+    aren't revisions of anything, and items in the trash. A pin whose own
+    document can't be shown here (see `services/pins.py`) hides nothing.
     """
 
     pinned = "pinned"
@@ -530,6 +556,19 @@ async def _resolve_item(
     return item
 
 
+async def lock_item(db: AsyncSession, item: Item) -> None:
+    """Read `item` again and keep others from writing it until the commit.
+
+    For a write that depends on what the item holds. FOR NO KEY UPDATE, so
+    that rows referring to the item can still be added meanwhile.
+    """
+    locked = await db.get(
+        Item, item.id, populate_existing=True, with_for_update={"key_share": True}
+    )
+    if locked is None or locked.deleted_at is not None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Item not found")
+
+
 @router.get("/api/spaces/{slug}/items", response_model=ListItemsResponse)
 async def list_items(
     slug: str,
@@ -558,18 +597,22 @@ async def list_items(
         # Hide the revisions this space passed over. Phrased as "there is
         # a pin for my family naming a different item", so a family with
         # no pin keeps every revision and the pinned item keeps itself.
+        # Only pins whose own item can be shown count, or a family could
+        # disappear altogether. And only active items are hidden: a pin
+        # chooses what the library shows, while someone looking through
+        # the trash needs to find whatever is in it.
+        pins = effective_pins(space.id, sources).subquery()
         stmt = stmt.where(
-            ~select(StandardRevision.item_id)
-            .join(
-                SpaceStandardPin,
-                SpaceStandardPin.family_id == StandardRevision.family_id,
+            or_(
+                Item.deleted_at.is_not(None),
+                ~select(StandardRevision.item_id)
+                .join(pins, pins.c.family_id == StandardRevision.family_id)
+                .where(
+                    StandardRevision.item_id == Item.id,
+                    pins.c.item_id != Item.id,
+                )
+                .exists(),
             )
-            .where(
-                StandardRevision.item_id == Item.id,
-                SpaceStandardPin.space_id == space.id,
-                SpaceStandardPin.item_id != Item.id,
-            )
-            .exists()
         )
     if status_ is ItemStatus.active:
         stmt = stmt.where(Item.deleted_at.is_(None))
@@ -937,15 +980,45 @@ async def fulltext_hits(
     return out
 
 
-@router.patch("/api/items/{item_id}", response_model=ItemResponse)
+@router.patch(
+    "/api/items/{item_id}",
+    response_model=ItemResponse,
+    responses={409: {"model": ItemConflict}},
+)
 async def update_item(
     item_id: uuid.UUID,
     payload: ItemUpdate,
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_session)],
-) -> dict[str, Any]:
+) -> dict[str, Any] | JSONResponse:
     item = await _resolve_item(db, user, item_id, minimum=SPACE_ROLE_EDITOR)
+    # Another save may have been committed since that read, or be about to.
+    await lock_item(db, item)
     changed: list[str] = []
+    if payload.base is not None:
+        base = payload.base
+        # The type is merged like a field of its own.
+        merged_type, fields = merge_edit(
+            {"item_type": base.item_type},
+            {"item_type": payload.item_type or base.item_type},
+            {"item_type": item.item_type},
+        )
+        merged_data, data_fields = merge_edit(
+            base.data,
+            base.data if payload.data is None else payload.data,
+            item.data,
+        )
+        fields += data_fields
+        if fields:
+            return JSONResponse(
+                ItemConflict(
+                    detail="Somebody else changed this meanwhile: " + ", ".join(fields),
+                    fields=fields,
+                    current=ItemBase(item_type=item.item_type, data=item.data),
+                ).model_dump(),
+                status.HTTP_409_CONFLICT,
+            )
+        payload = ItemUpdate(item_type=merged_type["item_type"], data=merged_data)
     if payload.item_type is not None and payload.item_type != item.item_type:
         changed.append("item_type")
     if payload.data is not None:

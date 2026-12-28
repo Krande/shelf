@@ -26,9 +26,14 @@ function makeDoc({
   } as unknown as PDFDocumentProxy;
 }
 
-function makePage(annotations: unknown[]) {
+/** An upright page 800 high, unless `toShown` maps its points otherwise. */
+function makePage(
+  annotations: unknown[],
+  toShown = (x: number, y: number) => [x, 800 - y],
+) {
   return {
     getAnnotations: vi.fn(async () => annotations),
+    getViewport: () => ({ convertToViewportPoint: toShown }),
   } as unknown as PDFPageProxy;
 }
 
@@ -72,7 +77,7 @@ describe("pageLinks", () => {
       { subtype: "Link", rect: [10, 700, 110, 720], dest: ["p4"] },
     ]);
     expect(await pageLinks(doc, page)).toEqual([
-      { rect: [10, 700, 100, 20], page: 4, url: null, label: "Page 4" },
+      { box: [10, 80, 100, 20], page: 4, url: null, label: "Page 4" },
     ]);
   });
 
@@ -87,7 +92,7 @@ describe("pageLinks", () => {
     ]);
     expect(await pageLinks(doc, page)).toEqual([
       {
-        rect: [0, 0, 50, 10],
+        box: [0, 790, 50, 10],
         page: null,
         url: "https://example.com/spec",
         label: "https://example.com/spec",
@@ -102,7 +107,17 @@ describe("pageLinks", () => {
     const page = makePage([
       { subtype: "Link", rect: [120, 90, 20, 40], dest: ["p1"] },
     ]);
-    expect((await pageLinks(doc, page))[0].rect).toEqual([20, 40, 100, 50]);
+    expect((await pageLinks(doc, page))[0].box).toEqual([20, 710, 100, 50]);
+  });
+
+  it("gives the box as the page is shown, not as it is stored", async () => {
+    // Turned by 270 degrees, which swaps the axes and reverses both.
+    const doc = makeDoc({ pageIndexOf: { p1: 0 } });
+    const page = makePage(
+      [{ subtype: "Link", rect: [20, 40, 120, 90], dest: ["p1"] }],
+      (x, y) => [800 - y, 600 - x],
+    );
+    expect((await pageLinks(doc, page))[0].box).toEqual([710, 480, 50, 100]);
   });
 
   it("drops annotations that aren't links", async () => {

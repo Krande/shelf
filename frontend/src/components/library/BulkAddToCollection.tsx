@@ -1,30 +1,25 @@
 import { useEffect, useRef, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { FolderPlus, X } from "lucide-react";
-import {
-  type Collection,
-  setItemCollections,
-} from "@/api/collections";
-import type { Item } from "@/api/items";
+import type { Collection } from "@/api/collections";
 
 /**
- * Bulk-action variant of CollectionAddPopover: picks one collection
- * and adds it to every selected item, preserving each item's existing
- * membership. Different semantics from the single-item popover, which
- * replaces the full membership set on toggle.
+ * Bulk-action variant of CollectionAddPopover: picks one collection to
+ * add every selected item to. It only picks; the page does the adding,
+ * the same way as for items dragged onto a collection, and reports what
+ * failed.
  */
 export default function BulkAddToCollection({
-  items,
+  count,
   collections,
-  slug,
-  onAdded,
+  busy,
+  onPick,
 }: {
-  items: Item[];
+  /** How many items are selected. */
+  count: number;
   collections: Collection[];
-  slug: string | null;
-  onAdded?: () => void;
+  busy: boolean;
+  onPick: (collectionId: string) => void;
 }) {
-  const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
@@ -39,30 +34,11 @@ export default function BulkAddToCollection({
     return () => document.removeEventListener("mousedown", onClick);
   }, [open]);
 
-  const add = useMutation({
-    mutationFn: async (collectionId: string) => {
-      await Promise.all(
-        items.map((it) => {
-          if (it.collection_ids.includes(collectionId)) return null;
-          return setItemCollections(it.id, [
-            ...it.collection_ids,
-            collectionId,
-          ]);
-        }),
-      );
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["items", slug] });
-      setOpen(false);
-      onAdded?.();
-    },
-  });
-
   return (
     <div className="relative" ref={ref}>
       <button
         onClick={() => setOpen((v) => !v)}
-        disabled={add.isPending}
+        disabled={busy}
         className="flex items-center gap-1 rounded px-2 py-1 text-xs hover:opacity-70 disabled:opacity-50"
         style={{ color: "var(--color-text)" }}
       >
@@ -85,7 +61,7 @@ export default function BulkAddToCollection({
             }}
           >
             <span>
-              Add {items.length} item{items.length === 1 ? "" : "s"} to…
+              Add {count} item{count === 1 ? "" : "s"} to…
             </span>
             <button
               onClick={() => setOpen(false)}
@@ -110,8 +86,11 @@ export default function BulkAddToCollection({
                 <button
                   key={c.id}
                   type="button"
-                  disabled={add.isPending}
-                  onClick={() => add.mutate(c.id)}
+                  disabled={busy}
+                  onClick={() => {
+                    setOpen(false);
+                    onPick(c.id);
+                  }}
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm hover:opacity-80 disabled:opacity-50"
                 >
                   <span className="truncate">{c.name}</span>

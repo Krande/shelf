@@ -18,7 +18,7 @@ from shelf.models import Attachment
 from shelf.services import queue, storage
 from shelf.worker import extract as extract_mod
 
-from .helpers import login
+from .helpers import login, store_upload
 
 PDF = b"%PDF-1.4\n%%EOF\n"
 
@@ -99,6 +99,7 @@ async def test_web_complete_publishes_after_commit(
 ) -> None:
     await login(client, "a@example.com")
     aid = await _registered_pdf(client)
+    await store_upload(aid)
     r = await client.post(f"/api/attachments/{aid}/complete")
     assert r.status_code == 200, r.text
     assert seen_at_publish == [(uuid.UUID(aid), True)]
@@ -132,6 +133,7 @@ async def test_token_complete_publishes_after_commit(
     )
     assert r.status_code == 201, r.text
     aid = uuid.UUID(r.json()["attachment"]["id"])
+    await store_upload(aid)
     r = await client.post(f"/api/v1/uploads/{aid}/complete", headers=_auth(token))
     assert r.status_code == 200, r.text
     assert seen_at_publish == [(aid, True)]
@@ -144,6 +146,8 @@ async def test_nothing_is_published_when_the_commit_fails(
 ) -> None:
     await login(client, "a@example.com")
     aid = await _registered_pdf(client)
+
+    await store_upload(aid)
 
     async def failing_commit(self: AsyncSession) -> None:
         raise RuntimeError("commit failed")

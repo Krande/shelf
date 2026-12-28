@@ -58,7 +58,13 @@ import {
   PREF_SUBCOLLECTION_AUTO_EXPAND_BELOW,
   usePref,
 } from "@/auth/prefs";
-import { editTarget, saveItem, type EditTarget } from "@/lib/saveItem";
+import {
+  baseAfter,
+  editTarget,
+  saveErrorText,
+  saveItem,
+  type EditTarget,
+} from "@/lib/saveItem";
 import { buildSubcollectionGroups } from "@/lib/subcollections";
 import {
   ALL_SEARCH_SCOPES,
@@ -74,6 +80,7 @@ import {
   scopeLabel,
   scopeRankOrder,
   type Item,
+  type ItemFields,
   type ItemSort,
   type ItemStatus,
   type SearchScope,
@@ -81,8 +88,8 @@ import {
 } from "@/api/items";
 import { errorText } from "@/api/client";
 import {
+  addItemToCollection,
   listCollections,
-  setItemCollections,
   updateCollection,
   type Collection,
 } from "@/api/collections";
@@ -100,6 +107,7 @@ import {
   UPLOAD_ACCEPT,
   UPLOAD_EXTENSION,
   uploadAttachment,
+  UploadUnconfirmedError,
 } from "@/api/attachments";
 import { itemTypeLabel } from "@/api/itemFields";
 import { useDebounce } from "@/hooks/useDebounce";
@@ -330,6 +338,14 @@ async function runForEach(
     reasons.add(errorText(r.reason));
   });
   return { total: ids.length, failed, reasons: [...reasons] };
+}
+
+/** Say how much failed and why. `#` in `what` is where the count goes. */
+function alertFailures(what: string, { total, failed, reasons }: BulkResult) {
+  window.alert(
+    `Could not ${what.replace("#", `${failed.length} of ${total} items`)}:` +
+      `\n\n${reasons.join("\n")}`,
+  );
 }
 
 const RAIL_PREF_KEY = "shelf:rail-open";
@@ -1171,7 +1187,7 @@ export default function LibraryPage() {
   const [editing, setEditing] = useState<EditTarget | null>(null);
   // The item a failed "New item" did create before a later step failed.
   // Saving again continues with it instead of creating a second one.
-  const createdItem = useRef<Item | null>(null);
+  const createdItem = useRef<{ item: Item; base: ItemFields } | null>(null);
 
   const save = useMutation({
     mutationFn: ({
@@ -1183,12 +1199,21 @@ export default function LibraryPage() {
     }) =>
       saveItem({
         slug: target?.slug ?? slug!,
-        item: target?.item ?? createdItem.current,
+        item: target?.item ?? createdItem.current?.item ?? null,
+        base: target?.base ?? createdItem.current?.base,
         form,
-        onWritten: (item) => {
-          if (!target) createdItem.current = item;
+        // A later step can still fail; what was sent is saved by then.
+        onWritten: (item, base) => {
+          if (target) setEditing((now) => now && { ...now, base });
+          else createdItem.current = { item, base };
         },
       }),
+    onError: (e, { target }) => {
+      const created = createdItem.current;
+      if (target) {
+        setEditing((now) => now && { ...now, base: baseAfter(e, now.base) });
+      } else if (created) created.base = baseAfter(e, created.base);
+    },
     onSuccess: ({ item, createdTags }, { target }) => {
       if (createdTags.length > 0) {
         // Push the new tag rows into the cache so the next render
@@ -1239,30 +1264,30 @@ export default function LibraryPage() {
     [searchParams, setSearchParams],
   );
 
-  // Documents dragged from the table onto a folder in the rail.
-  // Additive, like the bulk "Add to collection" action: dropping into a
-  // folder files it there, it does not move it out of the others.
+  // Documents dragged from the table onto a folder in the rail, or
+  // picked for one with the bulk "Add to collection" action. Additive:
+  // it files them there, it does not move them out of the others. Every
+  // one is sent, also those this page lists there already: its list may
+  // be out of date, and adding twice does nothing.
   const fileIntoCollection = useMutation({
-    mutationFn: async ({
+    mutationFn: ({
       collectionId,
       itemIds,
     }: {
       collectionId: string;
       itemIds: string[];
-    }) => {
-      for (const id of itemIds) {
-        const it = loadedItems.find((i) => i.id === id);
-        // Already there, or dragged from a listing this page no longer
-        // holds — either way there is nothing to write.
-        if (!it || it.collection_ids.includes(collectionId)) continue;
-        await setItemCollections(id, [...it.collection_ids, collectionId]);
-      }
-    },
-    onSuccess: () => {
+    }) => runForEach(itemIds, (id) => addItemToCollection(id, collectionId)),
+    onSuccess: (result) => {
       qc.invalidateQueries({ queryKey: ["items", slug] });
       qc.invalidateQueries({ queryKey: ["collections", slug] });
+      const { failed } = result;
+      if (failed.length === 0) return;
+      // A dragged row needn't be part of the selection; then that stays.
+      setCheckedIds((prev) =>
+        failed.every((id) => prev.has(id)) ? new Set(failed) : prev,
+      );
+      alertFailures("add # to the collection", result);
     },
-    onError: (e: Error) => window.alert(`Could not file: ${e.message}`),
   });
 
   /** Ids this drag carries: the whole checked set when the dragged row
@@ -1381,14 +1406,16 @@ export default function LibraryPage() {
     // Drop it into the collection currently in view, mirroring what
     // "New item" does — but skip the "unfiled" pseudo-collection.
     if (collectionParam && collectionParam !== "unfiled") {
-      await setItemCollections(item.id, [collectionParam]);
+      await addItemToCollection(item.id, collectionParam);
     }
     // The item is created before the upload, so a failed upload would
-    // otherwise leave an empty document behind. Roll it back on any
-    // failure, then rethrow so the caller can report it.
+    // otherwise leave an empty document behind. Roll it back, then
+    // rethrow so the caller can report it. Not when the file did arrive
+    // and only its confirmation failed: the document isn't empty then.
     try {
       await uploadAttachment(item.id, file);
     } catch (e) {
+      if (e instanceof UploadUnconfirmedError) throw e;
       try {
         await deleteItem(item.id);
       } catch {
@@ -1479,15 +1506,10 @@ export default function LibraryPage() {
 
   /** Refresh, leave what failed selected so it can be tried again, and
    *  say how much that was. */
-  function onBulkDone(what: string, { total, failed, reasons }: BulkResult) {
+  function onBulkDone(what: string, result: BulkResult) {
     qc.invalidateQueries({ queryKey: ["items", slug] });
-    setCheckedIds(new Set(failed));
-    if (failed.length > 0) {
-      window.alert(
-        `Could not ${what.replace("#", `${failed.length} of ${total} items`)}:` +
-          `\n\n${reasons.join("\n")}`,
-      );
-    }
+    setCheckedIds(new Set(result.failed));
+    if (result.failed.length > 0) alertFailures(what, result);
   }
   const bulkTrash = useMutation({
     mutationFn: (ids: string[]) => runForEach(ids, deleteItem),
@@ -1645,7 +1667,7 @@ export default function LibraryPage() {
       slug={editing?.slug ?? slug}
       initial={editing?.initial}
       loading={save.isPending}
-      error={save.error && errorText(save.error)}
+      error={save.error && saveErrorText(save.error)}
       onSubmit={(form) => save.mutate({ target: editing, form })}
       onClose={() => setFormOpen(false)}
     />
@@ -2070,9 +2092,15 @@ export default function LibraryPage() {
               {view === "library" ? (
                 <>
                   <BulkAddToCollection
-                    items={loadedItems.filter((i) => checkedIds.has(i.id))}
+                    count={checkedIds.size}
                     collections={collections.data ?? []}
-                    slug={slug}
+                    busy={fileIntoCollection.isPending}
+                    onPick={(collectionId) =>
+                      fileIntoCollection.mutate({
+                        collectionId,
+                        itemIds: [...checkedIds],
+                      })
+                    }
                   />
                   <BulkCopyToSpace
                     items={loadedItems.filter((i) => checkedIds.has(i.id))}

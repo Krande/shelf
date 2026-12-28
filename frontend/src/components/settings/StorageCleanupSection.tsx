@@ -9,12 +9,18 @@ export default function StorageCleanupSection() {
 
   const cleanup = useMutation({
     mutationFn: () => cleanupOrphanAttachments(60),
-    onSuccess: ({ deleted }) => {
-      setResult(
-        deleted === 0
-          ? "Nothing to clean up — no pending uploads older than an hour."
-          : `Deleted ${deleted} pending attachment${deleted === 1 ? "" : "s"}.`,
-      );
+    onSuccess: ({ deleted, finished }) => {
+      const done: string[] = [];
+      if (finished > 0) {
+        done.push(`Finished ${finished} upload${finished === 1 ? "" : "s"}.`);
+      }
+      if (deleted > 0) {
+        done.push(
+          `Deleted ${deleted} pending attachment${deleted === 1 ? "" : "s"}.`,
+        );
+      }
+      // Not "none left": one that storage gave no answer for stays pending.
+      setResult(done.join(" ") || "No pending uploads were cleaned up.");
       qc.invalidateQueries({ queryKey: ["attachments"] });
     },
     onError: (e: Error) => setResult(`Cleanup failed: ${e.message}`),
@@ -32,7 +38,8 @@ export default function StorageCleanupSection() {
       <p className="mb-3 text-xs" style={{ color: "var(--color-text-muted)" }}>
         Pending attachments are rows whose upload never finished — usually a tab
         close mid-PUT. They show up as "(pending)" on the item and can't be
-        opened. This sweeps any older than an hour so they're not left as ghosts.
+        opened. For any older than an hour, this finishes the upload if the file
+        arrived and removes the row if it didn't.
       </p>
       <button
         onClick={() => {

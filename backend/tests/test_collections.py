@@ -1,11 +1,15 @@
 """Integration tests for collections + item membership."""
 
+import asyncio
 import uuid
+from typing import Any
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import text
 
 from shelf.config import settings
+from shelf.db import engine
 
 from .helpers import login
 
@@ -529,3 +533,166 @@ async def test_subcollection_scope_is_empty_without_children(
     )
     assert r.status_code == 200, r.text
     assert r.json()["items"] == []
+
+
+# ── One collection of an item at a time ──────────────────────────────────────
+
+
+async def _memberships(client: AsyncClient, item_id: str) -> set[str]:
+    r = await client.get(f"/api/items/{item_id}")
+    assert r.status_code == 200, r.text
+    return set(r.json()["collection_ids"])
+
+
+async def _filing_events(client: AsyncClient) -> list[dict[str, Any]]:
+    """Details of the item.collections audit entries, oldest first."""
+    await login(client, "admin@example.com")
+    r = await client.get("/api/admin/audit", params={"action": "item.collections"})
+    assert r.status_code == 200, r.text
+    return [e["details"] for e in reversed(r.json()["events"])]
+
+
+async def test_adding_and_removing_one_collection_leaves_the_others(
+    client: AsyncClient,
+) -> None:
+    slug = await _login(client)
+    a, b, c = [await _sub(client, slug, name) for name in "ABC"]
+    doc = await _doc(client, slug, "Doc", [a])
+    other_doc = await _doc(client, slug, "Other", [a, b])
+    # Filed in B by another client, which the next request knows nothing of.
+    await client.put(
+        f"/api/items/{doc}/collections", json={"collection_ids": [a, b]}
+    )
+
+    r = await client.put(f"/api/items/{doc}/collections/{c}")
+    assert r.status_code == 204, r.text
+    assert await _memberships(client, doc) == {a, b, c}
+
+    r = await client.delete(f"/api/items/{doc}/collections/{a}")
+    assert r.status_code == 204, r.text
+    assert await _memberships(client, doc) == {b, c}
+    assert await _memberships(client, other_doc) == {a, b}
+
+
+async def test_repeating_an_add_or_remove_changes_and_logs_nothing(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "admin_emails", ["admin@example.com"])
+    slug = await _login(client)
+    a = await _sub(client, slug, "A")
+    b = await _sub(client, slug, "B")
+    doc = await _doc(client, slug, "Doc", [])
+
+    for method, coll in [
+        ("DELETE", a),  # never there
+        ("PUT", a),
+        ("PUT", a),
+        ("PUT", b),
+        ("DELETE", a),
+        ("DELETE", a),
+    ]:
+        r = await client.request(method, f"/api/items/{doc}/collections/{coll}")
+        assert r.status_code == 204, r.text
+    assert await _memberships(client, doc) == {b}
+
+    assert await _filing_events(client) == [
+        {"added": ["A"], "removed": []},
+        {"added": ["B"], "removed": []},
+        {"added": [], "removed": ["A"]},
+    ]
+
+
+async def test_simultaneous_adds_of_different_collections_all_stay(
+    client: AsyncClient,
+) -> None:
+    slug = await _login(client)
+    colls = [await _sub(client, slug, f"C{n}") for n in range(4)]
+    doc = await _doc(client, slug, "Doc", [])
+    answers = await asyncio.gather(
+        *(client.put(f"/api/items/{doc}/collections/{c}") for c in colls)
+    )
+    assert [r.status_code for r in answers] == [204] * 4
+    assert await _memberships(client, doc) == set(colls)
+
+
+async def test_adding_a_collection_another_request_is_adding(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other request's row is written but not committed, so this one
+    can't see it and only meets it on the unique key."""
+    monkeypatch.setattr(settings, "admin_emails", ["admin@example.com"])
+    slug = await _login(client)
+    coll = await _sub(client, slug, "A")
+    doc = await _doc(client, slug, "Doc", [])
+
+    async with engine.connect() as other:
+        await other.execute(
+            text(
+                "INSERT INTO item_collections (item_id, collection_id) "
+                "VALUES (:item, :coll)"
+            ),
+            {"item": doc, "coll": coll},
+        )
+        adding = asyncio.create_task(
+            client.put(f"/api/items/{doc}/collections/{coll}")
+        )
+        done, _ = await asyncio.wait({adding}, timeout=0.5)
+        assert not done, "expected to wait for the other transaction"
+        await other.commit()
+        r = await adding
+
+    assert r.status_code == 204, r.text
+    assert await _memberships(client, doc) == {coll}
+    # The one that wrote the row logs it; this one wrote nothing.
+    assert await _filing_events(client) == []
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+async def test_one_collection_routes_refuse_like_the_whole_set(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    monkeypatch.setattr(settings, "admin_emails", ["admin@example.com"])
+    await login(client, "admin@example.com")
+    for slug in ("one", "two"):
+        r = await client.post("/api/spaces", json={"name": slug, "slug": slug})
+        assert r.status_code == 201, r.text
+    filed = await _sub(client, "one", "Filed")
+    free = await _sub(client, "one", "Free")
+    foreign = await _sub(client, "two", "Foreign")
+    doc = await _doc(client, "one", "Doc", [filed])
+    trashed = await _doc(client, "one", "Trashed", [filed])
+    assert (await client.delete(f"/api/items/{trashed}")).status_code == 204
+    # What the request would change if it were let through.
+    coll = free if method == "PUT" else filed
+
+    async def status(item_id: str, coll_id: str) -> int:
+        r = await client.request(
+            method, f"/api/items/{item_id}/collections/{coll_id}"
+        )
+        return r.status_code
+
+    assert await status(doc, foreign) == 400
+    assert await status(trashed, coll) == 404
+    assert await status(str(uuid.uuid4()), coll) == 404
+    assert await status(doc, str(uuid.uuid4())) == 404
+
+    # An account exists once it has signed in, and only then can be added.
+    await login(client, "viewer@example.com")
+    await login(client, "admin@example.com")
+    r = await client.post(
+        "/api/spaces/one/members",
+        json={"email": "viewer@example.com", "role": "viewer"},
+    )
+    assert r.status_code == 201, r.text
+
+    await login(client, "viewer@example.com")
+    assert await status(doc, coll) == 403
+    await login(client, "stranger@example.com")
+    assert await status(doc, coll) == 404
+    await client.post("/auth/logout")
+    assert await status(doc, coll) == 401
+
+    await login(client, "admin@example.com")
+    assert await _memberships(client, doc) == {filed}
+    # Only the two documents' own filing.
+    assert len(await _filing_events(client)) == 2

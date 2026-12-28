@@ -1,17 +1,25 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, FolderPlus, X } from "lucide-react";
+import { errorText } from "@/api/client";
 import {
+  addItemToCollection,
   type Collection,
-  setItemCollections,
+  removeItemFromCollection,
 } from "@/api/collections";
+
+interface Toggle {
+  collection: Collection;
+  /** Whether the item is to be in it. */
+  member: boolean;
+}
 
 /**
  * One-click "Add to collection" affordance for the detail panel
  * header. Opens a small popover with a checkbox list of the user's
- * collections; toggling a checkbox immediately persists the new
- * membership set via PUT /api/items/{id}/collections (no save button,
- * no edit-mode round-trip).
+ * collections; toggling a checkbox immediately adds the item to that
+ * one collection or removes it from it (no save button, no edit-mode
+ * round-trip).
  *
  * The form's full collection picker stays — that one is the right
  * surface for "edit everything else at the same time".
@@ -53,21 +61,31 @@ export default function CollectionAddPopover({
   }, [open]);
 
   const persist = useMutation({
-    mutationFn: (ids: string[]) => setItemCollections(itemId, ids),
-    onSuccess: () => {
+    mutationFn: ({ collection, member }: Toggle) =>
+      member
+        ? addItemToCollection(itemId, collection.id)
+        : removeItemFromCollection(itemId, collection.id),
+    onMutate: ({ collection, member }) => show(collection.id, member),
+    onError: (e, { collection, member }) => {
+      show(collection.id, !member);
+      // Not in the popover: it may be closed by the time this fails.
+      window.alert(
+        `Could not ${member ? "add to" : "remove from"} "${collection.name}": ` +
+          errorText(e),
+      );
+    },
+    onSettled: () => {
       qc.invalidateQueries({ queryKey: ["items", slug] });
+      // Where the panel gets an item the loaded list doesn't hold.
+      qc.invalidateQueries({ queryKey: ["item", itemId] });
     },
   });
 
-  function toggle(id: string) {
+  function show(id: string, member: boolean) {
     setPendingIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      // Fire the mutation with the resolved set; it'll either replace
-      // an in-flight call or queue behind it. Either way the last one
-      // wins.
-      persist.mutate([...next]);
+      if (member) next.add(id);
+      else next.delete(id);
       return next;
     });
   }
@@ -124,7 +142,12 @@ export default function CollectionAddPopover({
                   <button
                     key={c.id}
                     type="button"
-                    onClick={() => toggle(c.id)}
+                    // One at a time, so that ticking and unticking the
+                    // same one can't arrive in the wrong order.
+                    disabled={persist.isPending}
+                    onClick={() =>
+                      persist.mutate({ collection: c, member: !checked })
+                    }
                     className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm hover:opacity-80"
                   >
                     <span

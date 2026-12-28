@@ -4,6 +4,7 @@ import {
   fieldsForType,
   itemTypeLabel,
   labelFor,
+  creatorName,
 } from "@/api/itemFields";
 import type { Item } from "@/api/items";
 import type { Collection } from "@/api/collections";
@@ -15,15 +16,6 @@ import ExportMenu from "./ExportMenu";
 import NotesSection from "./NotesSection";
 import StandardRevisions from "./StandardRevisions";
 import TagChips from "./TagChips";
-
-function formatCreator(c: {
-  firstName?: string;
-  lastName?: string;
-  name?: string;
-}): string {
-  if (c.name) return c.name;
-  return [c.firstName, c.lastName].filter(Boolean).join(" ").trim();
-}
 
 function formatDate(s: string): string {
   return new Date(s).toLocaleString();
@@ -129,6 +121,7 @@ export default function ItemDetail({
         <div className="flex items-center gap-1">
           {!trashed && canWrite && (
             <CollectionAddPopover
+              key={item.id}
               itemId={item.id}
               itemCollectionIds={item.collection_ids}
               collections={collections}
@@ -276,7 +269,7 @@ export default function ItemDetail({
                 <ul className="space-y-0.5">
                   {creators.map((c, i) => (
                     <li key={i} className="text-sm">
-                      {formatCreator(c)}
+                      {creatorName(c)}
                       {c.creatorType && c.creatorType !== "author" && (
                         <span
                           className="ml-1 text-xs"

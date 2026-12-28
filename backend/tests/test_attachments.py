@@ -12,6 +12,8 @@ from obstore.store import MemoryStore
 
 from shelf.services import storage
 
+from .helpers import store_upload
+
 
 @pytest.fixture(autouse=True)
 def memory_store() -> None:
@@ -142,6 +144,7 @@ async def test_cleanup_orphans_removes_pending_only(
             json={"filename": "ok.pdf", "content_type": "application/pdf"},
         )
     ).json()["attachment"]
+    await store_upload(finished["id"])
     await client.post(f"/api/attachments/{finished['id']}/complete")
 
     fresh_pending = (

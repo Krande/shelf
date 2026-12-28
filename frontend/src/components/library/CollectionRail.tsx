@@ -79,8 +79,7 @@ export default function CollectionRail({
   selection: Selection;
   onSelect: (s: Selection) => void;
   /** Documents dragged out of the table and dropped on a folder. Owned
-   *  by the page, which is what holds the items and their current
-   *  memberships. */
+   *  by the page, which files them and reports what failed. */
   onDropItems: (collectionId: string, itemIds: string[]) => void;
   /** Item types on screen, so the profile editor offers their fields
    *  first. */

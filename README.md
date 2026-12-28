@@ -372,6 +372,12 @@ every request, so a token outlives neither a revoked membership nor a dropped
 subscription — and a space allow-list is stored as ids, not slugs, so renaming
 a space doesn't quietly break it.
 
+A narrowed token can't create, read, change or delete anything outside its
+lists, and isn't told the names or ids of what it can't see. A collection-limited
+token therefore has to file whatever it creates in one of its collections, needs
+the nested option to create subcollections, and can only delete a collection when
+it covers everything below it.
+
 ![Minting a token: a name, its scopes, and the optional space and collection allow-lists](docs/screenshots/api-tokens.png)
 
 Admin is deliberately unreachable by token: no scope grants it, so a leaked

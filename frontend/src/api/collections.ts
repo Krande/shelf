@@ -72,15 +72,28 @@ export function deleteCollection(id: string): Promise<void> {
   });
 }
 
-export function setItemCollections(
-  itemId: string,
-  collectionIds: string[],
-): Promise<string[]> {
-  return apiFetch<string[]>(
-    `/api/items/${encodeURIComponent(itemId)}/collections`,
-    {
-      method: "PUT",
-      body: JSON.stringify({ collection_ids: collectionIds }),
-    },
+function membershipPath(itemId: string, collectionId: string): string {
+  return (
+    `/api/items/${encodeURIComponent(itemId)}` +
+    `/collections/${encodeURIComponent(collectionId)}`
   );
+}
+
+/** File the item in one more collection. The others are left as the
+ *  server has them, which may not be how this page last saw them. */
+export function addItemToCollection(
+  itemId: string,
+  collectionId: string,
+): Promise<void> {
+  return apiFetch<void>(membershipPath(itemId, collectionId), { method: "PUT" });
+}
+
+/** Take the item out of one collection, and only that one. */
+export function removeItemFromCollection(
+  itemId: string,
+  collectionId: string,
+): Promise<void> {
+  return apiFetch<void>(membershipPath(itemId, collectionId), {
+    method: "DELETE",
+  });
 }
