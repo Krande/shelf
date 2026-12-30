@@ -59,7 +59,14 @@ from ..services.audit import AuditAction, item_label, record, record_read
 from ..services.storage import attachment_storage_key
 from .attachments import reload_attachment, resolve_version, stored_size_or_error
 from .collections import lock_tree
-from .items import _SNIPPET_PAD, ScopeQuery, SearchScope, _escape_ilike, _parse_search
+from .items import (
+    _SNIPPET_PAD,
+    ScopeQuery,
+    SearchScope,
+    _escape_ilike,
+    _parse_search,
+    lock_item,
+)
 from .standards import (
     LinkRevisionRequest,
     RevisionsResponse,
@@ -1237,6 +1244,8 @@ async def update_item(
 ) -> dict[str, object]:
     """Update an item this token can write to."""
     item = await _resolve_owned_item(db, auth, item_id, SPACE_ROLE_EDITOR)
+    # Merging into a stale read would undo a save made at the same moment.
+    await lock_item(db, item)
     old_type = item.item_type
     old_data = dict(item.data) if isinstance(item.data, dict) else {}
 

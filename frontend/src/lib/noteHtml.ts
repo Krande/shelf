@@ -41,3 +41,9 @@ purify.addHook("afterSanitizeAttributes", (el) => {
 export function sanitizeNoteHtml(html: string): string {
   return purify.sanitize(html, CONFIG);
 }
+
+/** The text of a note, for where its formatting has no place. */
+export function noteHtmlToText(html: string): string {
+  const spaced = html.replace(/<\/(p|li|h[1-6]|blockquote|pre)>|<br\s*\/?>/gi, "$& ");
+  return new DOMParser().parseFromString(spaced, "text/html").body.textContent ?? "";
+}
