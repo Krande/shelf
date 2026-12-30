@@ -12,8 +12,10 @@ from typing import Any
 
 import httpx
 import pytest
+from authlib.integrations.base_client import OAuthError
 
 from shelf import preflight
+from shelf.auth.oidc import build_oauth
 from shelf.config import OIDCProvider, settings
 
 
@@ -178,10 +180,50 @@ async def test_valid_provider_resolves(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "oidc_providers", [_provider("https://idp.example.com")])
     _stub_get(
         monkeypatch,
-        payload={"authorization_endpoint": "https://idp.example.com/authorize"},
+        payload={
+            "issuer": "https://idp.example.com",
+            "authorization_endpoint": "https://idp.example.com/authorize",
+        },
     )
 
     assert "idp" in await preflight.check_oidc_providers()
+
+
+@pytest.mark.parametrize(
+    ("configured", "named", "accepted"),
+    [
+        ("https://idp.example.com/o/app/", "https://idp.example.com/o/app/", True),
+        ("https://idp.example.com/o/app", "https://idp.example.com/o/app/", True),
+        ("https://idp.example.com/o/app/", "https://idp.example.com/o/app", True),
+        ("https://idp.example.com/o/app/", "https://idp.example.com/", False),
+        ("https://idp.example.com/o/app/", None, False),
+    ],
+)
+async def test_the_document_must_name_the_configured_issuer(
+    monkeypatch: pytest.MonkeyPatch, configured: str, named: str | None, accepted: bool
+) -> None:
+    """The login client refuses a document that names another issuer, so the
+    startup check has to give the same answer as the client."""
+    provider = _provider(configured)
+    monkeypatch.setattr(settings, "oidc_providers", [provider])
+    metadata = {"authorization_endpoint": "https://idp.example.com/authorize"}
+    if named is not None:
+        metadata["issuer"] = named
+    _stub_get(monkeypatch, payload=metadata)
+
+    client = build_oauth([provider]).create_client("idp")
+    client.client_kwargs["transport"] = httpx.MockTransport(
+        lambda _: httpx.Response(200, json=metadata)
+    )
+
+    if accepted:
+        assert "idp" in await preflight.check_oidc_providers()
+        await client.load_server_metadata()
+    else:
+        with pytest.raises(preflight.PreflightError, match="names the issuer"):
+            await preflight.check_oidc_providers()
+        with pytest.raises(OAuthError, match="mismatching_issuer"):
+            await client.load_server_metadata()
 
 
 async def test_no_providers_is_not_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:

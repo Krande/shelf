@@ -284,6 +284,17 @@ async def check_oidc_providers() -> str:
                     f"OIDC provider {provider.name!r}: {url} carries no "
                     "authorization_endpoint; it is not a discovery document"
                 )
+            # authlib refuses, on every login, a document that names another
+            # issuer than the one its URL is built from.
+            named = metadata.get("issuer")
+            if not isinstance(named, str) or named.rstrip(
+                "/"
+            ) != provider.issuer.rstrip("/"):
+                raise PreflightError(
+                    f"OIDC provider {provider.name!r}: {url} names the issuer "
+                    f"{named!r}, not the configured {provider.issuer!r}; every "
+                    "login would be refused. The two must be the same URL"
+                )
             resolved.append(provider.name)
     return f"discovery resolved for {', '.join(resolved)}"
 
