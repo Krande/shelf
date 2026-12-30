@@ -106,8 +106,9 @@ def _edition_filter(
 
 
 def _is_pdf_attachment() -> ColumnElement[bool]:
-    """SQL twin of `conversion.is_pdf`, loosened to "declared a PDF, or
-    named like one" — it only orders results, never decides access."""
+    """Declared a PDF, or named like one. Looser than
+    `conversion.is_pdf_clause`, where a specific other type wins over the
+    name: this only orders results, never decides access."""
     return or_(
         func.lower(Attachment.content_type).startswith("application/pdf"),
         func.lower(Attachment.filename).endswith(".pdf"),
