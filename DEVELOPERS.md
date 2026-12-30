@@ -229,7 +229,8 @@ SHELF_ADMIN_EMAILS=["you@example.com"]
 
 # The API checks its dependencies once at startup and refuses to serve if
 # one is misconfigured - see "Startup checks" below. Set to false only to
-# start the app without them on purpose.
+# start the app without them on purpose; dev login and the session secret
+# are checked either way.
 SHELF_PREFLIGHT_ENABLED=true
 
 # NATS JetStream, for the background workers. Empty disables job publishing;
@@ -251,11 +252,14 @@ so a missing rule breaks them and nothing reaches the server), that the
 browser-facing store endpoint is not plaintext when the app is served over
 HTTPS, and that every OIDC issuer resolves a discovery document.
 
-Two checks look at configuration alone. Dev login is refused unless
-`SHELF_PUBLIC_BASE_URL` is a localhost URL; this one runs first, and also
-with `SHELF_PREFLIGHT_ENABLED=false`. The built-in development
-`SHELF_SESSION_SECRET_KEY` is refused unless dev login is on for such a
-localhost instance.
+Two checks look at configuration alone. They run first, before any
+dependency is waited for, and also with `SHELF_PREFLIGHT_ENABLED=false`; no
+setting turns them off. Dev login is refused unless `SHELF_PUBLIC_BASE_URL`
+is a localhost URL. The built-in development `SHELF_SESSION_SECRET_KEY` is
+public, and an empty or blank one is trivially guessed, so anyone could forge
+a login with either: both are refused unless `SHELF_PUBLIC_BASE_URL` is a
+localhost URL, and there they also need dev login on or
+`SHELF_PREFLIGHT_ENABLED=false`.
 
 Failures that look transient - connection refused, timeout, 5xx - are
 retried before giving up, so a dependency that is slow to start does not
@@ -269,8 +273,8 @@ publish, `unreachable`, or `disabled`) without connecting. An unreachable
 queue makes `status` read `degraded` but still answers 200: job state lives
 on the database row, so the instance keeps serving and the jobs wait.
 
-Set `SHELF_PREFLIGHT_ENABLED=false` to start without them (the dev-login
-check still runs).
+Set `SHELF_PREFLIGHT_ENABLED=false` to start without the dependency checks
+(the two configuration checks still run).
 
 ### Embedding
 
@@ -370,7 +374,7 @@ the migration Job. `issueReporting.allowedHosts` sets the Forgejo allow-list.
 
 ## OIDC / SSO
 
-Providers are a JSON list and none is special-cased — Authentik, Keycloak, Entra ID, Google, or anything else OIDC-compliant. Endpoints come from `{issuer}/.well-known/openid-configuration`.
+Providers are a JSON list and none is special-cased — Authentik, Keycloak, Entra ID, Google, or anything else OIDC-compliant. Endpoints come from `{issuer}/.well-known/openid-configuration`, and the `issuer` in that document has to be the configured one (a trailing slash doesn't matter): the login client refuses any other, so the API doesn't start with it. Two settings that cause it are Entra ID with a domain name or `common` where the tenant ID belongs, and Authentik with one issuer shared by all applications instead of one per provider.
 
 ```
 SHELF_OIDC_PROVIDERS='[{"name":"authentik","issuer":"https://authentik.example.com/application/o/shelf/","client_id":"...","client_secret":"..."}]'
