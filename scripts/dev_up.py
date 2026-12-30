@@ -1062,10 +1062,10 @@ def main() -> int:
             _note(ocr_note)
 
     # Anything that was uploaded while no queue was running has a row but
-    # no message — nothing ever told the worker about it. Re-publishing is
-    # idempotent (WorkQueue retention drops the duplicate once acked), so
-    # it's safe to do on every start and it means a stack that gains a
-    # worker catches up on its backlog instead of quietly ignoring it.
+    # no message — nothing ever told the worker about it. Re-publishing on
+    # every start means a stack that gains a worker catches up on its
+    # backlog instead of quietly ignoring it. A file whose job is still
+    # in the queue is processed twice: wasted time, nothing lost.
     if not args.no_worker:
         _step("Re-queueing attachments that never got extracted")
         _run(

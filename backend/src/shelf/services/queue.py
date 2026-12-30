@@ -10,6 +10,9 @@ Design notes:
 - One JetStream stream `shelf-jobs` covers all subjects under
   `shelf.jobs.>`. WorkQueue retention so a single consumer drains
   each message exactly once and JetStream auto-purges acked work.
+- A stream that is gone (the server lost its data) is made again by
+  the next publish or by the worker, whichever notices first. The jobs
+  that were in it are lost; their rows stay as they were.
 - A single shared connection is held in module state and re-used
   across requests. We don't pool — `nats-py` already multiplexes
   publishes over the one TCP connection.
@@ -62,6 +65,12 @@ SUBJECT_CONVERT = "shelf.jobs.attachment.convert"
 CONNECT_TIMEOUT_SECONDS = 2.0
 CONNECT_DEADLINE_SECONDS = 3.0
 CONNECT_RETRY_AFTER_SECONDS = 5.0
+# On an open connection, everything one publish does together: sending,
+# and making a missing stream and sending again.
+PUBLISH_DEADLINE_SECONDS = 5.0
+# JetStream's error code for "a stream of this name exists, with other
+# settings". With the same settings, creating it again succeeds.
+_STREAM_NAME_IN_USE = 10058
 
 _nc: NatsClient | None = None
 _js: JetStreamContext | None = None
@@ -108,7 +117,6 @@ async def _open(url: str) -> JetStreamContext:
     """Open a fresh client, replacing a closed one. Caller holds the lock."""
     global _nc, _js
     import nats
-    from nats.js.api import RetentionPolicy, StreamConfig
 
     _nc = None
     _js = None
@@ -117,19 +125,35 @@ async def _open(url: str) -> JetStreamContext:
     )
     _nc = nc
     _js = nc.jetstream()
-    # Idempotent stream assertion — first publisher to start wins,
-    # everyone else lands on the existing stream untouched.
     try:
-        await _js.add_stream(
+        await ensure_stream(_js)
+    except Exception as e:
+        # The connection is good; publishing and the worker try again.
+        log.warning("could not make stream %s: %s: %s", STREAM_NAME, type(e).__name__, e)
+    return _js
+
+
+async def ensure_stream(js: JetStreamContext) -> None:
+    """Make the job stream unless it exists; raises when it can't be made.
+
+    Safe to call from several processes at once: the first one makes it,
+    everyone else lands on the existing stream, which is never changed.
+    """
+    from nats.js.api import RetentionPolicy, StreamConfig
+    from nats.js.errors import APIError
+
+    try:
+        await js.add_stream(
             StreamConfig(
                 name=STREAM_NAME,
                 subjects=STREAM_SUBJECTS,
                 retention=RetentionPolicy.WORK_QUEUE,
             )
         )
-    except Exception as e:
-        log.debug("stream-assert noop (likely already exists): %s", e)
-    return _js
+    except APIError as e:
+        if e.err_code != _STREAM_NAME_IN_USE:
+            raise
+        log.debug("stream %s exists with other settings; left as it is", STREAM_NAME)
 
 
 async def publish_extract(attachment_id: uuid.UUID) -> bool:
@@ -137,33 +161,33 @@ async def publish_extract(attachment_id: uuid.UUID) -> bool:
 
     Returns True on a successful publish, False on no-op (no URL) or
     failure. Caller is expected not to gate user-visible work on the
-    return value — the row's `extraction_status='pending'` is the
-    durable signal; this just wakes the worker.
+    return value — the row's `extraction_status='pending'` records that
+    the work is due. A row whose message was never sent or got lost
+    waits for a rescan or the backfill script.
     """
     return await _publish(SUBJECT_EXTRACT, attachment_id)
 
 
 async def publish_ocr(attachment_id: uuid.UUID) -> bool:
     """Enqueue an OCR (Phase B) job for `attachment_id`. Caller has
-    already set `attachment_processing.ocr_status='queued'` so the
-    row is the durable signal even if NATS is down."""
+    already set `attachment_processing.ocr_status='queued'`. If this
+    returns False the row stays that way until OCR is requested again
+    or the text is extracted again; no worker looks for such rows."""
     return await _publish(SUBJECT_OCR, attachment_id)
 
 
 async def publish_ocr_gpu(attachment_id: uuid.UUID) -> bool:
-    """Enqueue a GPU-tier OCR job (olmOCR / Qwen2.5-VL-7B). Same
-    durability story as ``publish_ocr``: caller has set
-    ``ocr_status='queued'`` so even if NATS is down the row is the
-    truth and any worker that reconnects drains the backlog."""
+    """Enqueue a GPU-tier OCR job (olmOCR / Qwen2.5-VL-7B). Caller has
+    set ``ocr_status='queued'``, and as in ``publish_ocr`` a row whose
+    message is lost isn't picked up by itself."""
     return await _publish(SUBJECT_OCR_GPU, attachment_id)
 
 
 async def publish_outline(attachment_id: uuid.UUID) -> bool:
     """Enqueue an outline-generation (Phase C) job. The handler is
-    the GPU worker pod (Marker); if it isn't running the row's
-    `outline_status='queued'` is the durable signal — JetStream
-    holds the message and the next time the consumer subscribes
-    it'll drain the backlog."""
+    the GPU worker pod (Marker); if it isn't running JetStream holds
+    the message and the next time the consumer subscribes it'll drain
+    the backlog. A message that was lost leaves the row `queued`."""
     return await _publish(SUBJECT_OUTLINE, attachment_id)
 
 
@@ -202,11 +226,29 @@ async def _publish(subject: str, attachment_id: uuid.UUID) -> bool:
     if js is None:
         return False
     try:
-        await js.publish(subject, payload)
+        async with asyncio.timeout(PUBLISH_DEADLINE_SECONDS):
+            await _send(js, subject, payload)
         return True
     except Exception:
         log.exception("publish %s failed for %s", subject, attachment_id)
         return False
+
+
+async def _send(js: JetStreamContext, subject: str, payload: bytes) -> None:
+    """Publish; when no stream takes the subject, make it and send once more.
+
+    The server loses the stream when it loses its storage, while this
+    connection survives or reconnects by itself. No stream answered, so
+    nothing was stored and sending again can't double the job.
+    """
+    from nats.js.errors import NoStreamResponseError
+
+    try:
+        await js.publish(subject, payload)
+    except NoStreamResponseError:
+        log.warning("stream %s is missing; making it again", STREAM_NAME)
+        await ensure_stream(js)
+        await js.publish(subject, payload)
 
 
 JobKind = Literal["extract", "convert", "ocr", "ocr_gpu", "outline"]

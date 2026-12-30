@@ -5,9 +5,11 @@ instead; the older copies are left alone rather than churned, since
 they're doing no harm.
 """
 
+import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 
 import obstore
@@ -95,3 +97,18 @@ async def get_me(client: AsyncClient) -> dict[str, Any]:
     data = resp.json()
     assert isinstance(data, dict)
     return data
+
+
+class QueueMessage:
+    """A delivered job message that records how the worker answered it."""
+
+    def __init__(self, attachment_id: object, delivery: int = 1) -> None:
+        self.data = json.dumps({"attachment_id": str(attachment_id)}).encode()
+        self.metadata = SimpleNamespace(num_delivered=delivery)
+        self.answers: list[str] = []
+
+    async def ack(self) -> None:
+        self.answers.append("ack")
+
+    async def nak(self, delay: float | None = None) -> None:
+        self.answers.append(f"nak {delay}")

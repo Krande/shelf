@@ -19,6 +19,7 @@ Heuristics:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import logging
@@ -118,7 +119,9 @@ async def extract_attachment(attachment_id: str | uuid.UUID) -> None:
             )
             att.sha256 = hashlib.sha256(original).hexdigest()
 
-        pages, toc_count = _extract_pages_and_toc(body)
+        # In a thread: a large PDF takes many seconds, and everything else
+        # in this process waits for the event loop meanwhile.
+        pages, toc_count = await asyncio.to_thread(_extract_pages_and_toc, body)
         # `text_content` stays as the joined text — the search EXISTS
         # path against per-page rows is the live one, but the
         # extraction-status admin still reports `text_chars` and a few
@@ -160,7 +163,7 @@ async def extract_attachment(attachment_id: str | uuid.UUID) -> None:
         # flags. UPSERT so a rescan replaces the previous assessment
         # without us having to load + edit the row.
         page_count = len(pages)
-        quality = assess_text_quality(text, page_count)
+        quality = await asyncio.to_thread(assess_text_quality, text, page_count)
         needs_outline = assess_outline_need(toc_count, page_count)
         now = datetime.now(UTC)
 

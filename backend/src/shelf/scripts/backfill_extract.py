@@ -17,9 +17,10 @@ spots:
    rendered. Any convertible upload with no rendering and no failed
    attempt is queued for conversion, which chains into extraction.
 
-The script is idempotent: a row that was already enqueued just gets
-another message, and JetStream's WORK_QUEUE retention drops the
-duplicate once the worker acks the first one.
+Run it when no jobs are waiting. A row whose job is still in the queue
+gets a second message, the queue keeps both, and the file is processed
+twice; a conversion or OCR that runs twice also stores a second copy.
+OCR and outline jobs that were lost are not covered.
 """
 
 from __future__ import annotations

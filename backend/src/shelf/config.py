@@ -106,6 +106,9 @@ class Settings(BaseSettings):
     def _check_frame_ancestors(cls, sources: list[str]) -> list[str]:
         return validate_sources(sources)
 
+    # Signs the session cookies. The default is public, so startup refuses it,
+    # and an empty or blank value, unless public_base_url is a localhost URL,
+    # also with preflight_enabled off (see preflight.check_session_secret).
     session_secret_key: str = "dev-secret-do-not-use-in-production"
     session_ttl_seconds: int = 24 * 3600
     session_cookie_name: str = "shelf_session"
@@ -165,7 +168,8 @@ class Settings(BaseSettings):
     # deployment that cannot reach its database, bucket or OIDC provider is
     # broken, and failing at boot with the reason beats reporting healthy
     # and failing later in someone's browser. Turn off only where the app
-    # is started without its dependencies on purpose.
+    # is started without its dependencies on purpose; the checks on dev login
+    # and the session secret run either way.
     preflight_enabled: bool = True
     # Transient failures (connection refused, timeout, 5xx) are retried this
     # many times before giving up, so a dependency that is slow to come up
