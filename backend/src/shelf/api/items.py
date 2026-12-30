@@ -50,13 +50,13 @@ from ..models import (
     ItemTag,
     Space,
     StandardRevision,
-    Tag,
     User,
 )
 from ..services import storage
 from ..services.audit import AuditAction, item_label, record
 from ..services.edit_merge import merge_edit
 from ..services.pins import effective_pins
+from ..services.tags import has_tag, wanted_tags
 
 router = APIRouter(tags=["items"])
 
@@ -628,29 +628,10 @@ async def list_items(
         stmt = stmt.where(search.where)
     scope_rank = search.rank
 
-    if tag:
-        # AND across multiple ?tag= params: each tag must be present.
-        # Tags are matched by name (case-insensitive via the CITEXT
-        # column) against the normalised `tags` table joined through
-        # `item_tags`. Subquery-per-tag keeps the SQL straightforward
-        # and the cardinality is small for any single user's library.
-        for t in tag:
-            t_clean = t.strip()
-            if t_clean:
-                stmt = stmt.where(
-                    select(ItemTag.item_id)
-                    .join(Tag, Tag.id == ItemTag.tag_id)
-                    .where(
-                        ItemTag.item_id == Item.id,
-                        # Every source space, not just this one: an
-                        # inherited standard carries the tags it was
-                        # given where it lives, and filtering against
-                        # only the local tag table would drop it.
-                        Tag.space_id.in_(sources),
-                        Tag.name == t_clean,
-                    )
-                    .exists()
-                )
+    # Every source space, not just this one: an inherited item is filtered
+    # by the tags it was given where it lives.
+    for name in wanted_tags(tag):
+        stmt = stmt.where(has_tag(name, sources))
 
     if collection:
         # Special-cased "unfiled" → items with no collection memberships.

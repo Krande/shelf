@@ -31,7 +31,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import RedirectResponse
 from obstore import put_async
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import ColumnElement, delete, func, select
+from sqlalchemy import ColumnElement, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,6 +57,7 @@ from ..models import (
 from ..services import extraction, queue, resolve, storage, uploads
 from ..services.audit import AuditAction, item_label, record, record_read
 from ..services.storage import attachment_storage_key
+from ..services.tags import has_tag, wanted_tags
 from .attachments import reload_attachment, resolve_version, stored_size_or_error
 from .collections import lock_tree
 from .items import (
@@ -1748,6 +1749,10 @@ async def search(
     CLI's browser searches "in this folder": `collection_scope=subtree`
     takes in every collection below the named one as well.
 
+    `tag` keeps items that carry the tag, whatever the case; give it more
+    than once and all of them are required. A name in a `tags` list inside
+    the item's own `data` counts too, matched exactly as written there.
+
     `hits=N` attaches each row's first N matching pages (`page_hits`)
     and how many there are in all (`page_hit_count`), in one extra query
     for the whole page of results. `/items/{id}/hits` has the rest.
@@ -1765,12 +1770,15 @@ async def search(
         return []
     if parsed.where is not None:
         stmt = stmt.where(parsed.where)
-    if tag:
-        for t in tag:
-            if t.strip():
-                stmt = stmt.where(
-                    Item.data.cast(JSONB).contains({"tags": [t.strip()]})
-                )
+    for name in wanted_tags(tag):
+        # `data` is stored as the client sent it, so a client can keep a
+        # `tags` list of its own there; that counts here as well.
+        stmt = stmt.where(
+            or_(
+                has_tag(name, spaces),
+                Item.data.cast(JSONB).contains({"tags": [name]}),
+            )
+        )
 
     if space is not None:
         wanted = {s.strip() for s in space if s.strip()}

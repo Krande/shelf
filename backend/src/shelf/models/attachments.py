@@ -36,7 +36,8 @@ class ExtractionStatus(StrEnum):
     extracted = "extracted"
     empty = "empty"
     failed = "failed"
-    skipped = "skipped"  # non-PDF content type
+    # Nothing to read: a file shelf can't convert, or whose conversion failed.
+    skipped = "skipped"
 
 
 class Attachment(UUIDPK, Timestamps, Base):
