@@ -27,6 +27,7 @@ import contextlib
 import logging
 import os
 import re
+import signal
 import sys
 import tempfile
 import time
@@ -166,6 +167,10 @@ async def olmocr_attachment(attachment_id: str | uuid.UUID) -> None:
 async def mark_failed_terminal(attachment_id: str | uuid.UUID) -> None:
     aid = uuid.UUID(str(attachment_id))
     try:
+        # The last attempt can fail while a cancellation comes in.
+        row = await get_db().get_processing(aid)
+        if row is not None and row.ocr_status == "cancelled":
+            return
         await get_db().upsert_processing(
             aid,
             {"ocr_status": "failed", "ocr_engine": _engine_label()},
@@ -219,7 +224,8 @@ async def _run_olmocr_async(
                 stderr=asyncio.subprocess.PIPE,
             )
             _RUNNING_PROCS[aid] = proc
-            cancel_task = asyncio.create_task(_cancel_poll(aid))
+            cancelled = asyncio.Event()
+            cancel_task = asyncio.create_task(_cancel_poll(aid, cancelled))
             progress_task = asyncio.create_task(
                 _read_stderr_with_progress(aid, proc, logf)
             )
@@ -234,9 +240,17 @@ async def _run_olmocr_async(
                     failed_pages = await progress_task
                 _RUNNING_PROCS.pop(aid, None)
 
-        if rc is not None and rc < 0:
+        # Only the poller's own signal is a cancel; see ocr.py.
+        if cancelled.is_set():
             log_path.unlink(missing_ok=True)
             return None
+        if rc < 0:
+            tail = _read_log_tail(log_path)
+            raise RuntimeError(
+                f"olmocr_runner killed by signal {-rc} "
+                f"({signal.strsignal(-rc)}) (full log: {log_path}): "
+                f"...{tail}"
+            )
         if rc != 0:
             tail = _read_log_tail(log_path)
             raise RuntimeError(
@@ -281,7 +295,7 @@ def _read_file_sync(path: str) -> bytes:
         return f.read()
 
 
-async def _cancel_poll(aid: uuid.UUID) -> None:
+async def _cancel_poll(aid: uuid.UUID, cancelled: asyncio.Event) -> None:
     while True:
         try:
             await asyncio.sleep(CANCEL_POLL_INTERVAL)
@@ -300,6 +314,7 @@ async def _cancel_poll(aid: uuid.UUID) -> None:
                 proc.terminate()
             except ProcessLookupError:
                 return
+            cancelled.set()
             try:
                 await asyncio.wait_for(
                     proc.wait(), timeout=CANCEL_GRACE_SECONDS

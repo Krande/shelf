@@ -28,6 +28,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import tempfile
 import time
 import uuid
@@ -216,6 +217,10 @@ async def mark_failed_terminal(attachment_id: str | uuid.UUID) -> None:
     is reached. Best-effort — failures here just log."""
     aid = uuid.UUID(str(attachment_id))
     try:
+        # The last attempt can fail while a cancellation comes in.
+        row = await get_db().get_processing(aid)
+        if row is not None and row.ocr_status == "cancelled":
+            return
         await get_db().upsert_processing(
             aid,
             {"ocr_status": "failed", "ocr_engine": _engine_label()},
@@ -268,7 +273,8 @@ async def _run_ocrmypdf_async(
             stderr=asyncio.subprocess.PIPE,
         )
         _RUNNING_PROCS[aid] = proc
-        cancel_task = asyncio.create_task(_cancel_poll(aid))
+        cancelled = asyncio.Event()
+        cancel_task = asyncio.create_task(_cancel_poll(aid, cancelled))
         progress_task = asyncio.create_task(
             _read_stderr_with_progress(aid, proc)
         )
@@ -286,11 +292,16 @@ async def _run_ocrmypdf_async(
                 stderr_tail = await progress_task
             _RUNNING_PROCS.pop(aid, None)
 
-        # SIGTERM on Linux gives the child exit code -15; on a
-        # graceful cancel we treat that as "cancelled, no result"
-        # rather than a failure.
-        if rc is not None and rc < 0:
+        # Only the poller's own signal means "cancelled, no result".
+        # The exit code can't tell: a kill from outside (SIGKILL when
+        # memory runs out) is negative too, and is a failure to retry.
+        if cancelled.is_set():
             return None
+        if rc < 0:
+            raise RuntimeError(
+                f"ocrmypdf killed by signal {-rc} ({signal.strsignal(-rc)}): "
+                f"{stderr_tail.strip()[:2000]}"
+            )
         if rc != 0:
             # ocrmypdf maps these to specific exit codes:
             #   2  bad input file (encrypted, malformed …)
@@ -387,9 +398,10 @@ async def _write_progress(
         log.exception("write_progress failed for %s", aid)
 
 
-async def _cancel_poll(aid: uuid.UUID) -> None:
+async def _cancel_poll(aid: uuid.UUID, cancelled: asyncio.Event) -> None:
     """Watch ``attachment_processing.ocr_status`` while a subprocess
     is running and SIGTERM it the moment a cancel signal lands.
+    ``cancelled`` is set once that signal was sent.
 
     The poll lives as long as the subprocess is in _RUNNING_PROCS;
     the caller cancels this task once the subprocess exits. We
@@ -415,6 +427,7 @@ async def _cancel_poll(aid: uuid.UUID) -> None:
                 proc.terminate()
             except ProcessLookupError:
                 return
+            cancelled.set()
             try:
                 await asyncio.wait_for(
                     proc.wait(), timeout=CANCEL_GRACE_SECONDS
