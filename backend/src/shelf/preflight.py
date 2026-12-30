@@ -336,18 +336,25 @@ async def check_dev_login() -> str:
 
 
 async def check_session_secret() -> str:
-    """Refuse to run a real deployment on the documented dev secret.
+    """Refuse to run a real deployment without a session secret of its own.
 
-    Only a local dev instance - dev login on, served from localhost - may
-    keep the built-in value.
+    The built-in value is in the public source and an empty or blank one is
+    trivially guessed, so anyone could sign a session with either. Neither
+    is ever accepted unless public_base_url is a localhost URL.
+    There, dev login must be on as well, or the startup checks off.
+    Configuration only, so it never retries.
     """
-    if settings.session_secret_key != DEV_SESSION_SECRET:
+    secret = settings.session_secret_key
+    if secret.strip() and secret != DEV_SESSION_SECRET:
         return "set"
-    if settings.dev_login_enabled and _is_loopback_url(settings.public_base_url):
-        return "built-in development value (local dev instance)"
+    if _is_loopback_url(settings.public_base_url) and (
+        settings.dev_login_enabled or not settings.preflight_enabled
+    ):
+        return "not set, or the built-in development value (local dev instance)"
     raise PreflightError(
-        "session_secret_key is still the built-in development value; "
-        "set it to a generated secret"
+        "session_secret_key is not set, or is still the built-in development "
+        "value - anyone could forge a login. Set SHELF_SESSION_SECRET_KEY to a "
+        "generated secret ('openssl rand -hex 32')"
     )
 
 
@@ -357,21 +364,32 @@ READINESS_CHECKS: tuple[tuple[str, Check], ...] = (
     ("object-store", check_object_store),
 )
 
-# Configuration-only checks run first, so a refused setting fails at once
+# Security settings, checked without touching a dependency. These run even
+# with preflight_enabled off: skipping the dependency checks must not also
+# allow an insecure setting on a public host.
+CONFIGURATION_CHECKS: tuple[tuple[str, Check], ...] = (
+    ("dev-login", check_dev_login),
+    ("session-secret", check_session_secret),
+)
+
+# Configuration checks run first, so a refused setting fails at once
 # instead of after the retries spent waiting on a slow dependency.
 STARTUP_CHECKS: tuple[tuple[str, Check], ...] = (
-    ("dev-login", check_dev_login),
+    *CONFIGURATION_CHECKS,
     *READINESS_CHECKS,
     ("browser-upload", check_browser_upload),
     ("oidc", check_oidc_providers),
-    ("session-secret", check_session_secret),
 )
 
 
 async def run_startup_checks() -> list[CheckResult]:
-    """Run every check, raising PreflightError on the first hard failure."""
+    """Run the checks, raising PreflightError on the first hard failure.
+
+    With preflight_enabled off, only the configuration checks run.
+    """
     results = []
-    for name, check in STARTUP_CHECKS:
+    checks = STARTUP_CHECKS if settings.preflight_enabled else CONFIGURATION_CHECKS
+    for name, check in checks:
         result = await _retrying(name, check)
         logger.info("preflight %s: %s", result.name, result.detail)
         results.append(result)
@@ -394,7 +412,6 @@ async def run_readiness_checks() -> list[CheckResult]:
 __all__ = [
     "CheckResult",
     "PreflightError",
-    "check_dev_login",
     "run_readiness_checks",
     "run_startup_checks",
 ]
