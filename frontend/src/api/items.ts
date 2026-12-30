@@ -137,9 +137,17 @@ export interface ItemCreate {
   data?: ItemData;
 }
 
+export interface ItemFields {
+  item_type: string;
+  data: ItemData;
+}
+
 export interface ItemUpdate {
   item_type?: string;
   data?: ItemData;
+  /** What the edit started from. The server then writes only what was
+   *  changed, and refuses (409) what somebody else has changed too. */
+  base?: ItemFields;
 }
 
 export interface ListItemsResponse {
@@ -333,9 +341,9 @@ export function copyItem(
 
 export interface FulltextHit {
   page_number: number;
-  // Server-rendered HTML — only ts_headline's <mark> tags are
-  // emitted; the surrounding text is escaped by Postgres before the
-  // tags are inserted. Render via dangerouslySetInnerHTML.
+  // Server-rendered HTML: `_build_snippet` in the backend's api/items.py
+  // escapes the page text with html.escape and puts one <mark> around
+  // the match. Render via dangerouslySetInnerHTML.
   snippet_html: string;
 }
 

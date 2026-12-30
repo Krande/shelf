@@ -245,7 +245,7 @@ export default function ReaderPage() {
         const task = pdfjs.getDocument({ url });
         const loaded = await task.promise;
         if (cancelled) {
-          await loaded.destroy();
+          await task.destroy();
           return;
         }
         const dims = await dimsPromise;

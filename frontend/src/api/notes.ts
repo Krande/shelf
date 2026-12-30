@@ -63,10 +63,16 @@ export function setNoteVisibility(
   );
 }
 
-export function updateNote(id: string, contentHtml: string): Promise<Note> {
+/** `baseHtml` is the text the edit started from; the server refuses (409,
+ *  with what the note says now) when that has changed. */
+export function updateNote(
+  id: string,
+  contentHtml: string,
+  baseHtml?: string,
+): Promise<Note> {
   return apiFetch<Note>(`/api/notes/${encodeURIComponent(id)}`, {
     method: "PUT",
-    body: JSON.stringify({ content_html: contentHtml }),
+    body: JSON.stringify({ content_html: contentHtml, base_html: baseHtml }),
   });
 }
 

@@ -13,6 +13,10 @@ export interface NoteDraft {
   /** The note being edited, or "" for a new one. */
   noteId: string;
   html: string;
+  /** The saved text this edit started from; none for a new note. */
+  base?: string;
+  /** What the note says now, when that refused the last save. */
+  theirs?: string;
   /** Why the last attempt to save it failed. */
   error?: string;
 }

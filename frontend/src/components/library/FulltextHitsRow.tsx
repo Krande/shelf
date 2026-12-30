@@ -100,9 +100,9 @@ export default function FulltextHitsRow({
                         Page {h.page_number}
                       </span>
                       <span
-                        // ts_headline output is escaped by Postgres
-                        // before its <mark>/</mark> tags are inserted,
-                        // so this is safe to render as HTML.
+                        // The server escapes the page text and adds
+                        // only its own <mark> around the match, so this
+                        // is safe to render as HTML.
                         dangerouslySetInnerHTML={{
                           __html: h.snippet_html,
                         }}

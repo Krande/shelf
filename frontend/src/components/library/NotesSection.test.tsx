@@ -174,6 +174,45 @@ describe("a failed note request", () => {
     expect(editor()).toHaveValue("<p>first</p> changed");
   });
 
+  it("shows a text saved meanwhile beside one's own, and then replaces it", async () => {
+    const bodies: unknown[] = [];
+    write = (_url, init) => {
+      bodies.push(JSON.parse(init.body as string));
+      return bodies.length > 1
+        ? Response.json({})
+        : Response.json(
+            { detail: "Changed meanwhile", content_html: "<p>theirs</p>" },
+            { status: 409 },
+          );
+    };
+    renderWithProviders(<Harness />);
+    await screen.findByText("first");
+    await click("Edit note");
+    await userEvent.type(editor()!, " mine");
+    await click("Save");
+    expect(await screen.findByText("theirs")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("also changed somewhere else");
+    expect(editor()).toHaveValue("<p>first</p> mine");
+    // Still there to compare with while typing on.
+    await userEvent.type(editor()!, "!");
+    expect(screen.getByText("theirs")).toBeInTheDocument();
+    await click("Save");
+    await waitFor(() => expect(editor()).toBeNull());
+    expect(bodies).toEqual([
+      { content_html: "<p>first</p> mine", base_html: "<p>first</p>" },
+      { content_html: "<p>first</p> mine!", base_html: "<p>theirs</p>" },
+    ]);
+  });
+
+  it("writes nothing when nothing was typed", async () => {
+    renderWithProviders(<Harness />);
+    await screen.findByText("first");
+    await click("Edit note");
+    await click("Save");
+    await waitFor(() => expect(editor()).toBeNull());
+    expect(writes).toEqual([]);
+  });
+
   it("is shown for a deletion", async () => {
     write = refuse;
     vi.spyOn(window, "confirm").mockReturnValue(true);

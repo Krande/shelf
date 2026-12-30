@@ -18,6 +18,7 @@ from html import unescape
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -71,6 +72,17 @@ class NoteCreate(BaseModel):
 
 class NoteUpdate(BaseModel):
     content_html: str = Field(default="", max_length=200_000)
+    # The text the edit started from. With it, the save is answered with
+    # 409 when the note has been changed since. No length limit: it is what
+    # the note holds, and a longer one can have come from an import.
+    base_html: str | None = None
+
+
+class NoteConflict(BaseModel):
+    """Nothing was saved; `content_html` is what the note says now."""
+
+    detail: str
+    content_html: str
 
 
 class NoteVisibilityUpdate(BaseModel):
@@ -144,9 +156,15 @@ async def _resolve_note(
     role = await require_space_role(
         db, space, user.id, SPACE_ROLE_VIEWER, label="Note not found"
     )
+    _require_visible(note, user)
+    return note, role
+
+
+def _require_visible(note: Note, user: User) -> None:
+    """404 for somebody else's private note. Goes by the row as it was
+    read last, so run it again after reading the row again."""
     if note.visibility != VISIBILITY_SPACE and note.author_id != user.id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Note not found")
-    return note, role
 
 
 def _require_can_edit(note: Note, user: User, role: str) -> None:
@@ -155,8 +173,8 @@ def _require_can_edit(note: Note, user: User, role: str) -> None:
     Otherwise it takes editor on the space, which covers tidying up the
     author-less rows that predate the column. A shared note is still
     somebody's writing, so this is deliberately not "any editor may edit
-    anyone's note" for private ones — those never get here, because
-    `_resolve_note` has already 404'd them.
+    anyone's note" for private ones: this doesn't look at the visibility,
+    so `_require_visible` has to have passed on the same read of the row.
     """
     if note.author_id is not None and note.author_id == user.id:
         return
@@ -217,15 +235,38 @@ async def create_note(
     return _to_response(note, user.id)
 
 
-@router.put("/api/notes/{note_id}", response_model=NoteResponse)
+@router.put(
+    "/api/notes/{note_id}",
+    response_model=NoteResponse,
+    responses={409: {"model": NoteConflict}},
+)
 async def update_note(
     note_id: uuid.UUID,
     payload: NoteUpdate,
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_session)],
-) -> NoteResponse:
+) -> NoteResponse | JSONResponse:
     note, role = await _resolve_note(db, user, note_id)
+    # Two saves at once must see each other. None: deleted since that read.
+    locked = await db.get(
+        Note, note_id, populate_existing=True, with_for_update={"key_share": True}
+    )
+    if locked is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Note not found")
+    # The author can have made it private while this waited for the lock.
+    _require_visible(note, user)
     _require_can_edit(note, user, role)
+    if payload.base_html is not None and note.content_html not in (
+        payload.base_html,
+        payload.content_html,
+    ):
+        return JSONResponse(
+            NoteConflict(
+                detail="This note was changed somewhere else meanwhile",
+                content_html=note.content_html,
+            ).model_dump(),
+            status.HTTP_409_CONFLICT,
+        )
     note.content_html = payload.content_html
     note.content_text = html_to_text(payload.content_html)
     note.updated_at = datetime.now(UTC)

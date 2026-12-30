@@ -3,7 +3,14 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import LibraryPage from "./LibraryPage";
 import type { Item } from "@/api/items";
-import { makeMe, mockApi, refuse, renderWithProviders } from "@/test/utils";
+import {
+  conflict,
+  makeMe,
+  mockApi,
+  refuse,
+  renderWithProviders,
+  sequence,
+} from "@/test/utils";
 
 function space(id: string, over: object = {}) {
   return {
@@ -172,6 +179,63 @@ describe("saving an item", () => {
     expect(within(dialog()!).getByDisplayValue("New title")).toBeInTheDocument();
   });
 
+  it("names what changed meanwhile, and replaces only that when saved again", async () => {
+    const start = { title: "Title one", publisher: "P", place: "" };
+    const writes = api(
+      {
+        "PATCH /api/items/one": sequence(
+          conflict(["title"], {
+            item_type: "document",
+            data: { title: "Their title", publisher: "Q", place: "Theirs" },
+          }),
+          item("one"),
+        ),
+      },
+      [item("one", { data: start })],
+    );
+    await edit("one");
+    await retitle("one");
+    await click("Save");
+    const alert = await within(dialog()!).findByRole("alert");
+    expect(alert).toHaveTextContent("Title is now “Their title”.");
+    expect(alert).not.toHaveTextContent("Publisher");
+    expect(within(dialog()!).getByDisplayValue("New title")).toBeInTheDocument();
+    await click("Save");
+    await waitFor(() => expect(dialog()).toBeNull());
+    // The empty field was so before: leaving it out would be a change.
+    const data = { ...start, title: "New title" };
+    expect(writes.map((w) => w.body)).toEqual([
+      { item_type: "document", data, base: { item_type: "document", data: start } },
+      {
+        item_type: "document",
+        data,
+        base: { item_type: "document", data: { ...start, title: "Their title" } },
+      },
+    ]);
+  });
+
+  it("measures a save after a half-finished one against what was written", async () => {
+    const writes = api({
+      // Holds a change of somebody else's that the form doesn't show.
+      "PATCH /api/items/two": item("two", {
+        data: { title: "New title", publisher: "Theirs" },
+      }),
+      "PUT /api/items/two/tags": sequence(refuse("Try later", 503), []),
+    });
+    await edit("two");
+    await retitle("two");
+    await userEvent.type(screen.getByPlaceholderText("Add a tag…"), "steel{Enter}");
+    await click("Save");
+    expect(await within(dialog()!).findByRole("alert")).toHaveTextContent("Try later");
+    await click("Save");
+    await waitFor(() => expect(dialog()).toBeNull());
+    const saved = { item_type: "document", data: { title: "New title" } };
+    expect(writes.filter((w) => w.method === "PATCH").at(-1)?.body).toEqual({
+      ...saved,
+      base: saved,
+    });
+  });
+
   it("doesn't create the item twice when a later step failed", async () => {
     let refused = 0;
     const made = item("made");
@@ -198,6 +262,12 @@ describe("saving an item", () => {
       "PATCH /api/items/made",
       "PUT /api/items/made/tags",
     ]);
+    // Somebody may have edited it since it was created.
+    expect(writes[2].body).toEqual({
+      item_type: "document",
+      data: {},
+      base: { item_type: "document", data: {} },
+    });
   });
 });
 

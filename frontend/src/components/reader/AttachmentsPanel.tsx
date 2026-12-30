@@ -3,8 +3,9 @@ import { Download, Paperclip } from "lucide-react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 
 interface EmbeddedFile {
+  /** What pdfjs fetches the content by. Unique, unlike the filename. */
+  id: string;
   filename: string;
-  content: Uint8Array;
 }
 
 /**
@@ -16,29 +17,46 @@ interface EmbeddedFile {
  * usual case for one that does.
  */
 export function AttachmentsPanel({ doc }: { doc: PDFDocumentProxy | null }) {
-  const [files, setFiles] = useState<EmbeddedFile[] | undefined>(undefined);
+  // Kept with the document it was read from: an id means nothing in
+  // another one, and `doc` changes before the next list has arrived.
+  const [list, setList] = useState<{
+    doc: PDFDocumentProxy;
+    files: EmbeddedFile[];
+  } | null>(null);
 
   useEffect(() => {
     if (!doc) return;
     let cancelled = false;
     doc
       .getAttachments()
-      .then((found: Record<string, EmbeddedFile> | null) => {
+      .then((found) => {
         if (cancelled) return;
-        setFiles(found ? Object.values(found) : []);
+        setList({
+          doc,
+          files: [...(found ?? [])].map(([id, { filename }]) => ({
+            id,
+            filename,
+          })),
+        });
       })
       .catch(() => {
-        if (!cancelled) setFiles([]);
+        if (!cancelled) setList({ doc, files: [] });
       });
     return () => {
       cancelled = true;
     };
   }, [doc]);
 
-  function save(file: EmbeddedFile) {
+  // The list carries names only; the bytes are read when asked for.
+  async function save(from: PDFDocumentProxy, file: EmbeddedFile) {
+    const content = await from.getAttachmentContent(file.id).catch(() => null);
+    if (!content) {
+      window.alert(`Could not read ${file.filename} from this PDF.`);
+      return;
+    }
     // Copied into a fresh buffer: the view pdfjs hands back can be
     // backed by memory it reuses.
-    const blob = new Blob([new Uint8Array(file.content)]);
+    const blob = new Blob([new Uint8Array(content)]);
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -49,9 +67,10 @@ export function AttachmentsPanel({ doc }: { doc: PDFDocumentProxy | null }) {
     URL.revokeObjectURL(url);
   }
 
-  if (files === undefined) {
+  if (!list || list.doc !== doc) {
     return <Empty>Loading…</Empty>;
   }
+  const { files } = list;
   if (files.length === 0) {
     return <Empty>Nothing is embedded in this PDF.</Empty>;
   }
@@ -60,10 +79,10 @@ export function AttachmentsPanel({ doc }: { doc: PDFDocumentProxy | null }) {
     <div className="min-h-0 flex-1 overflow-y-auto py-1">
       <ul>
         {files.map((file) => (
-          <li key={file.filename}>
+          <li key={file.id}>
             <button
               type="button"
-              onClick={() => save(file)}
+              onClick={() => void save(list.doc, file)}
               title={`Save ${file.filename}`}
               className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:opacity-80"
               style={{ color: "var(--color-text)" }}

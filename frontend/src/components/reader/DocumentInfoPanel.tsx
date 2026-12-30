@@ -23,7 +23,13 @@ import ItemDetail from "@/components/library/ItemDetail";
 import ItemForm, {
   type ItemFormSubmission,
 } from "@/components/library/ItemForm";
-import { editTarget, saveItem, type EditTarget } from "@/lib/saveItem";
+import {
+  baseAfter,
+  editTarget,
+  saveErrorText,
+  saveItem,
+  type EditTarget,
+} from "@/lib/saveItem";
 
 export function DocumentInfoPanel({
   attachmentId,
@@ -82,8 +88,18 @@ export function DocumentInfoPanel({
     }: {
       target: EditTarget;
       form: ItemFormSubmission;
-    }) => saveItem({ slug: target.slug, item: target.item, form }),
+    }) =>
+      saveItem({
+        slug: target.slug,
+        item: target.item,
+        base: target.base,
+        form,
+        // A later step can still fail; what was sent is saved by then.
+        onWritten: (_item, base) => setEditing((now) => now && { ...now, base }),
+      }),
     onSuccess: () => setEditing(null),
+    onError: (e) =>
+      setEditing((now) => now && { ...now, base: baseAfter(e, now.base) }),
     // After a failure too: part of it may have been written.
     onSettled: (_data, _error, { target }) => {
       qc.invalidateQueries({ queryKey: ["item", target.item.id] });
@@ -176,7 +192,7 @@ export function DocumentInfoPanel({
         slug={editing?.slug ?? null}
         initial={editing?.initial}
         loading={save.isPending}
-        error={save.error && errorText(save.error)}
+        error={save.error && saveErrorText(save.error)}
         onSubmit={(form) => editing && save.mutate({ target: editing, form })}
         onClose={() => setEditing(null)}
       />
