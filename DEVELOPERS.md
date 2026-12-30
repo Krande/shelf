@@ -476,6 +476,40 @@ bucket policy or lifecycle rule can address one space's objects without going
 through the database. Existing objects keep their original keys and are not
 rewritten; keys are stored per row, so both layouts coexist.
 
+## Storage report
+
+`pixi run storage-report` compares the bucket with the database and reports the
+stored files no row names, with their number and size. It changes nothing,
+neither in the bucket nor in the database. In a deployment, run it inside the
+API's container, which has the settings it needs:
+
+```sh
+kubectl exec deploy/<release>-shelf-api -c api -- python -m shelf.scripts.storage_report
+```
+
+| Group | Means |
+|---|---|
+| in use | a row names the object, or it is the `.original` copy of an upload that has a row |
+| no row yet, too recent to judge | younger than `--min-age-hours` (default 24, at least 1), or stored since the oldest transaction still open began: its row may be about to be committed |
+| no row names these | left over, for example from an upload or a worker job that failed after storing its file |
+| the attachment's row names another key | nothing uses the object, but it **may be the only copy of the file** |
+| may not be Shelf's | in a space this database doesn't have, an unknown attachment in the old `items/…` layout, or a name Shelf doesn't give; another installation may own them |
+| second copies | `<key>.original` beside its upload: identical, not proved identical, or different, in which case it is the only copy of the original |
+
+A second copy counts as identical when both have the same size and the same
+MD5-based ETag. Where the ETags prove nothing, `--verify` downloads both files
+and compares them. `--keys` lists the keys, and `--json` prints the report as
+JSON.
+
+The report can't see unfinished multipart uploads, or old versions in a bucket
+that keeps them. And if the database is a clone, or was restored from an older
+dump, files stored since then look unused although they aren't.
+
+There is no report, only a message and exit code 1, when the store or the
+database can't be read to the end, when the database holds no attachment, or
+when its role can't see the transactions of other roles (connect as the API
+does).
+
 ## Background workers
 
 Jobs go to NATS JetStream and are consumed by `python -m shelf.worker`, running from the same image as the API. Job state also lives on the database row, so a worker being down delays work rather than losing it.

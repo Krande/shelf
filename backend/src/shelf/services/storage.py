@@ -6,16 +6,25 @@ Azure Blob, GCS, or a local filesystem. The backend is chosen by config.
 """
 
 import asyncio
+import hashlib
 import logging
 import secrets
 import uuid
 from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 import httpx
-from obstore import copy_async, delete_async, head_async, sign_async
-from obstore.exceptions import NotFoundError
+import obstore
+from obstore import (
+    copy_async,
+    delete_async,
+    head_async,
+    list_with_delimiter_async,
+    sign_async,
+)
+from obstore.exceptions import InvalidPathError, NotFoundError
 from obstore.store import (
     AzureStore,
     GCSStore,
@@ -35,6 +44,10 @@ DEFAULT_PRESIGN_TTL = timedelta(minutes=15)
 # How long one "is it there?" lookup may take. obstore retries a failing
 # store by itself, for minutes when connections hang.
 LOOKUP_TIMEOUT_SECONDS = 10.0
+
+# How long a listing may take to give its next page.
+LIST_TIMEOUT_SECONDS = 60.0
+LIST_PAGE = 1000
 
 log = logging.getLogger(__name__)
 
@@ -148,6 +161,25 @@ async def head_object(key: str) -> dict[str, object]:
     return dict(meta)
 
 
+@dataclass(frozen=True)
+class StoredObject:
+    key: str
+    size: int
+    modified: datetime
+    etag: str | None
+
+
+async def _look_up(key: str) -> dict[str, object] | None:
+    """What storage says of the object, or None when it says there is none."""
+    try:
+        return await asyncio.wait_for(head_object(key), LOOKUP_TIMEOUT_SECONDS)
+    # obstore reports a 404 as the builtin; its own class covers the rest.
+    except (FileNotFoundError, NotFoundError):
+        return None
+    except Exception as e:
+        raise StorageUnavailableError(f"{type(e).__name__}: {e}") from e
+
+
 async def stored_size(key: str) -> int | None:
     """The object's size in bytes, or None when storage says it isn't there.
 
@@ -155,17 +187,76 @@ async def stored_size(key: str) -> int | None:
     denied, timeout) raises ``StorageUnavailableError`` instead of
     reading as "missing": callers delete or refuse things on that answer.
     """
-    try:
-        head = await asyncio.wait_for(head_object(key), LOOKUP_TIMEOUT_SECONDS)
-        size = head["size"]
-        if not isinstance(size, int):
-            raise TypeError(f"no size in the answer for {key}")
-        return size
-    # obstore reports a 404 as the builtin; its own class covers the rest.
-    except (FileNotFoundError, NotFoundError):
+    head = await _look_up(key)
+    if head is None:
         return None
+    size = head.get("size")
+    if not isinstance(size, int):
+        raise StorageUnavailableError(f"no size in the answer for {key}")
+    return size
+
+
+async def stored_object(key: str) -> StoredObject | None:
+    """The object as a listing shows it. Fails as ``stored_size`` does."""
+    head = await _look_up(key)
+    if head is None:
+        return None
+    size, modified, etag = head.get("size"), head.get("last_modified"), head.get("e_tag")
+    if not isinstance(size, int) or not isinstance(modified, datetime):
+        raise StorageUnavailableError(f"no size or date in the answer for {key}")
+    return StoredObject(key, size, modified, etag if isinstance(etag, str) else None)
+
+
+async def list_objects(directory: str) -> AsyncIterator[list[StoredObject]]:
+    """Everything under ``directory``, page by page.
+
+    Raises ``StorageUnavailableError`` when the listing can't be finished,
+    so one that ends without an error is complete.
+    """
+    try:
+        pages = aiter(obstore.list(get_store(), prefix=directory, chunk_size=LIST_PAGE))
+        while True:
+            page = await asyncio.wait_for(anext(pages, None), LIST_TIMEOUT_SECONDS)
+            if page is None:
+                return
+            yield [
+                StoredObject(m["path"], m["size"], m["last_modified"], m["e_tag"]) for m in page
+            ]
     except Exception as e:
         raise StorageUnavailableError(f"{type(e).__name__}: {e}") from e
+
+
+async def list_top_level() -> list[str]:
+    """The names at the top of the bucket, directories with a ``/`` at the
+    end. Fails as ``list_objects`` does."""
+    try:
+        top = await asyncio.wait_for(list_with_delimiter_async(get_store()), LIST_TIMEOUT_SECONDS)
+    except InvalidPathError:
+        # A key obstore can't represent, such as one with a control character.
+        return ["(names that can't be shown)"]
+    except Exception as e:
+        raise StorageUnavailableError(f"{type(e).__name__}: {e}") from e
+    return sorted(
+        [*(f"{d}/" for d in top["common_prefixes"]), *(m["path"] for m in top["objects"])]
+    )
+
+
+async def object_sha256(key: str, client: httpx.AsyncClient) -> tuple[str, int] | None:
+    """Reads the whole object: its SHA-256 and how many bytes that took.
+    None when it isn't there; other failures as in ``stored_size``."""
+    digest = hashlib.sha256()
+    read = 0
+    try:
+        async with stream_object(key, client) as (_, chunks):
+            async for chunk in chunks:
+                digest.update(chunk)
+                read += len(chunk)
+    # Signing the URL fails with obstore's errors, or a RuntimeError.
+    except Exception as e:
+        if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 404:
+            return None
+        raise StorageUnavailableError(f"{type(e).__name__}: {e}") from e
+    return digest.hexdigest(), read
 
 
 async def read_object(key: str) -> bytes:
@@ -467,6 +558,7 @@ __all__ = [
     "ObjectStore",
     "S3Store",
     "StorageUnavailableError",
+    "StoredObject",
     "attachment_blob_keys",
     "copy_object",
     "delete_attachment_blobs",
@@ -477,8 +569,11 @@ __all__ = [
     "ensure_original",
     "get_store",
     "head_object",
+    "list_objects",
+    "list_top_level",
     "object_client",
     "object_exists",
+    "object_sha256",
     "original_key",
     "presign_download",
     "presign_download_internal",
@@ -486,6 +581,7 @@ __all__ = [
     "read_object",
     "reset_store",
     "restore_from_original",
+    "stored_object",
     "stored_size",
     "stream_object",
 ]

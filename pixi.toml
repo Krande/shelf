@@ -415,6 +415,11 @@ cmd = "python -m shelf.scripts.grant_admin"
 cwd = "backend"
 description = "Grant the admin role to an existing user by email (--revoke to take it back). Escape hatch when SHELF_ADMIN_EMAILS isn't practical."
 
+[tasks.storage-report]
+cmd = "python -m shelf.scripts.storage_report"
+cwd = "backend"
+description = "Report stored files that no database row names, with their number and size. Changes nothing."
+
 [tasks.alembic-down]
 cmd = "alembic downgrade -1"
 cwd = "backend"
