@@ -41,12 +41,15 @@ asyncpg = "*"
 alembic = "*"
 pydantic = ">=2"
 pydantic-settings = "*"
-authlib = "*"
-joserfc = "*"
+# The lower bounds on authlib, joserfc, python-multipart and pypdf are the first
+# versions without a known critical or high vulnerability, so that a later
+# solve can't go back to one that has it.
+authlib = ">=1.9.0"
+joserfc = ">=1.7.5"
 httpx = "*"
-python-multipart = "*"
+python-multipart = ">=0.0.30"
 itsdangerous = "*"
-pypdf = "*"
+pypdf = ">=7.2.0"
 nats-py = "*"
 # PyMuPDF powers the outline worker's font-heuristic heading detection.
 # conda-forge's build exposes it as `fitz` only, not the newer `pymupdf`
@@ -143,26 +146,33 @@ ghostscript = "*"
 unpaper = "*"
 pngquant = "*"
 qpdf = "*"
-
-[feature.gpu.pypi-options]
-# PyTorch's own index, which is where the cu124 builds live. None of this is on
-# conda-forge in a cu124 flavour.
-extra-index-urls = ["https://download.pytorch.org/whl/cu124"]
+# olmocr's cached-path requires rich<14. The conda packages are solved first,
+# so without this bound rich 15 is fixed by then, and the solve falls back to a
+# cached-path from 2022 and, through it, to a transformers without Qwen2.5-VL.
+rich = "<14"
 
 [feature.gpu.pypi-dependencies]
 # torch<2.7 keeps Pascal (sm_61) in the default cu124 wheel — the 2.7 release
 # line dropped sm_61 from stock builds. Operators on Turing or newer can lift
 # this; on Pascal cards it is load-bearing.
-torch = "<2.7"
-torchvision = "<0.22"
+#
+# From PyTorch's own index, which is where the cu124 builds live. Named here
+# for the two packages only: as an extra index for the environment it comes
+# before PyPI, and its old copies of urllib3, requests and others win.
+torch = { version = "<2.7", index = "https://download.pytorch.org/whl/cu124" }
+torchvision = { version = "<0.22", index = "https://download.pytorch.org/whl/cu124" }
 # olmOCR-2 (Qwen2.5-VL-7B) — high-quality OCR for complex documents.
 # shelf.worker.olmocr_runner lazy-imports these inside its entry point, so
 # importing the worker module on the CPU tier stays free of them.
 olmocr = "*"
-transformers = "*"
+# 4.49 is the first release with Qwen2_5_VLForConditionalGeneration.
+transformers = ">=4.49"
 accelerate = "*"
 compressed-tensors = "*"
 bitsandbytes = "*"
+# The runner subsets the fallback fonts it adds to a PDF with it. The other
+# environments have it through ocrmypdf.
+fonttools = "*"
 
 # ── Environments ─────────────────────────────────────────────────────────────
 #
@@ -404,6 +414,11 @@ description = "Mint a worker-scoped API token (e.g. for the GPU worker host). Pa
 cmd = "python -m shelf.scripts.grant_admin"
 cwd = "backend"
 description = "Grant the admin role to an existing user by email (--revoke to take it back). Escape hatch when SHELF_ADMIN_EMAILS isn't practical."
+
+[tasks.storage-report]
+cmd = "python -m shelf.scripts.storage_report"
+cwd = "backend"
+description = "Report stored files that no database row names, with their number and size. Changes nothing."
 
 [tasks.alembic-down]
 cmd = "alembic downgrade -1"
