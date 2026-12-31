@@ -111,6 +111,7 @@ import {
 } from "@/api/attachments";
 import { itemTypeLabel } from "@/api/itemFields";
 import { useDebounce } from "@/hooks/useDebounce";
+import { carriesFiles, useFileDrag } from "@/hooks/useFileDrag";
 import { useResizableWidth } from "@/hooks/useResizableWidth";
 import {
   useColumnWidths,
@@ -1395,24 +1396,36 @@ export default function LibraryPage() {
     total: number;
   } | null>(null);
 
+  /** Where the page's own uploads go: the collection in view, mirroring
+   *  what "New item" does. "Unfiled" isn't one. */
+  const openCollectionId =
+    collectionParam && collectionParam !== "unfiled" ? collectionParam : null;
+  const filesHeld = useFileDrag();
+  const [filesOverList, setFilesOverList] = useState(false);
+  // An inherited collection belongs to another space, which refuses it.
+  const listTakesFiles =
+    !!slug &&
+    writable &&
+    view === "library" &&
+    !collections.data?.find((c) => c.id === openCollectionId)?.is_inherited;
+  const openCollectionName = collections.data?.find(
+    (c) => c.id === openCollectionId,
+  )?.name;
+
   /** Create one document item from one file, rolling the item back if the
    *  upload half fails. */
-  async function uploadOnePdf(file: File) {
+  async function uploadOnePdf(file: File, collectionId: string | null) {
     const title = file.name.replace(UPLOAD_EXTENSION, "") || file.name;
     const item = await createItem(slug!, {
       item_type: "document",
       data: { title },
     });
-    // Drop it into the collection currently in view, mirroring what
-    // "New item" does — but skip the "unfiled" pseudo-collection.
-    if (collectionParam && collectionParam !== "unfiled") {
-      await addItemToCollection(item.id, collectionParam);
-    }
-    // The item is created before the upload, so a failed upload would
-    // otherwise leave an empty document behind. Roll it back, then
+    // The item is created before the rest, so a failure would otherwise
+    // leave an empty document behind. Roll it back, then
     // rethrow so the caller can report it. Not when the file did arrive
     // and only its confirmation failed: the document isn't empty then.
     try {
+      if (collectionId) await addItemToCollection(item.id, collectionId);
       await uploadAttachment(item.id, file);
     } catch (e) {
       if (e instanceof UploadUnconfirmedError) throw e;
@@ -1427,16 +1440,27 @@ export default function LibraryPage() {
   }
 
   const uploadPdf = useMutation({
-    mutationFn: async (files: File[]) => {
+    // One batch at a time: files dropped during an upload wait for it.
+    scope: { id: "upload-documents" },
+    mutationFn: async ({
+      files,
+      collectionId,
+      refused = [],
+    }: {
+      files: File[];
+      collectionId: string | null;
+      /** Lines on files that aren't uploaded, for the report at the end. */
+      refused?: string[];
+    }) => {
       const created: Item[] = [];
-      const failed: string[] = [];
+      const failed: string[] = [...refused];
       setPdfProgress({ done: 0, total: files.length });
       // Sequential: each file is three round trips plus a PUT to object
       // storage, and a parallel burst mainly makes "which one failed"
       // harder to answer.
       for (const [i, file] of files.entries()) {
         try {
-          created.push(await uploadOnePdf(file));
+          created.push(await uploadOnePdf(file, collectionId));
         } catch (e) {
           // One bad file shouldn't strand the rest of the batch — the
           // others have nothing to do with it. Collect and carry on.
@@ -1449,6 +1473,7 @@ export default function LibraryPage() {
     onSettled: () => setPdfProgress(null),
     onSuccess: ({ created, failed }) => {
       qc.invalidateQueries({ queryKey: ["items", slug] });
+      qc.invalidateQueries({ queryKey: ["collections", slug] });
       // Open the last one that landed — for a single file that's the
       // familiar "upload then look at it".
       const last = created.at(-1);
@@ -1469,7 +1494,20 @@ export default function LibraryPage() {
     // Cleared before the upload starts so picking the same file again
     // still fires a change event.
     e.target.value = "";
-    if (files.length > 0) uploadPdf.mutate(files);
+    if (files.length > 0) {
+      uploadPdf.mutate({ files, collectionId: openCollectionId });
+    }
+  }
+
+  /** Upload files dropped on a folder, or (null) outside any. Unlike the
+   *  file picker, a drop can hold anything, folders included. */
+  function onDropFiles(collectionId: string | null, dropped: File[]) {
+    if (dropped.length === 0) return;
+    const files = dropped.filter((f) => UPLOAD_EXTENSION.test(f.name));
+    const refused = dropped
+      .filter((f) => !files.includes(f))
+      .map((f) => `${f.name}: not a type of file Shelf takes`);
+    uploadPdf.mutate({ files, collectionId, refused });
   }
 
   // Bulk-download the PDFs of every checked document as a single ZIP.
@@ -1744,6 +1782,8 @@ export default function LibraryPage() {
             onDropItems={(collectionId, itemIds) =>
               fileIntoCollection.mutate({ collectionId, itemIds })
             }
+            filesHeld={filesHeld}
+            onDropFiles={slug && writable ? onDropFiles : undefined}
           />
         )}
 
@@ -2149,7 +2189,49 @@ export default function LibraryPage() {
 
           <div className="flex min-h-0 flex-1">
             <div
-              className="flex-1 min-w-0 overflow-auto"
+              data-testid="document-list"
+              className="relative flex min-w-0 flex-1"
+              onDragOver={(e) => {
+                if (!listTakesFiles || !carriesFiles(e)) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "copy";
+                setFilesOverList(true);
+              }}
+              onDragLeave={() => setFilesOverList(false)}
+              onDrop={(e) => {
+                setFilesOverList(false);
+                if (!listTakesFiles || !carriesFiles(e)) return;
+                e.preventDefault();
+                onDropFiles(openCollectionId, Array.from(e.dataTransfer.files));
+              }}
+            >
+            {filesHeld && listTakesFiles && (
+              // Lets the pointer through, so the drop reaches the list.
+              <div
+                className="pointer-events-none absolute inset-1 z-20 flex items-center justify-center rounded border-2 border-dashed"
+                style={{
+                  borderColor: "var(--color-accent)",
+                  backgroundColor: `color-mix(in srgb, var(--color-accent) ${
+                    filesOverList ? 18 : 5
+                  }%, transparent)`,
+                }}
+              >
+                <span
+                  className="rounded border px-3 py-1.5 text-sm font-medium"
+                  style={{
+                    borderColor: "var(--color-accent)",
+                    backgroundColor: "var(--color-surface)",
+                    color: "var(--color-text)",
+                  }}
+                >
+                  {openCollectionName
+                    ? `Drop to upload to ${openCollectionName}`
+                    : "Drop to upload without a collection"}
+                </span>
+              </div>
+            )}
+            <div
+              className="min-w-0 flex-1 overflow-auto"
               style={{ backgroundColor: "var(--color-surface)" }}
             >
               {items.isLoading && (
@@ -2455,6 +2537,7 @@ export default function LibraryPage() {
                   {items.isFetchingNextPage ? "Loading more…" : ""}
                 </div>
               )}
+            </div>
             </div>
 
             {/* Drag handle for the detail pane. Sits in the flex row
