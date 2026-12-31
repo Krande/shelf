@@ -32,7 +32,7 @@ installable on its own with [pixi](https://pixi.sh):
 
 ```sh
 pixi global install shelf-cli \
-  --git https://github.com/Krande/shelf.git --subdirectory cli --tag v0.20.1
+  --git https://github.com/Krande/shelf.git --subdirectory cli --tag v0.21.0
 ```
 
 The tag is the shelf release the client belongs to; it is kept at the latest
