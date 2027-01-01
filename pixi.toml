@@ -119,6 +119,9 @@ unpaper = "*"
 # pikepdf pulled in elsewhere. Floor at 17 because the worker uses the 17.x
 # positional ocr() signature.
 ocrmypdf = ">=17.0"
+# Joins the pages of a converted image on disk (shelf.worker.image_pdf).
+# ocrmypdf brings it anyway; named because the worker imports it itself.
+pikepdf = "*"
 
 # ── Environments ─────────────────────────────────────────────────────────────
 #
