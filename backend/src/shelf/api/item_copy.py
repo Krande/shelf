@@ -531,8 +531,9 @@ async def _copy_processing(
         state["ocr_status"] = "done"
     if state.get("outline_status") in _IN_FLIGHT:
         state["outline_status"] = "queued"
-        # Likewise, and OCR always goes on to the outline.
-        if not ocr_ahead and not (extracting and state["needs_outline"]):
+        # Extraction sends the outline of a row already queued, whatever
+        # it finds in the file, and OCR goes on to the outline as well.
+        if not ocr_ahead and not extracting:
             jobs.append(queue.Job("outline", new_att.id))
 
     if proc is not None:

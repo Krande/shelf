@@ -1,0 +1,12 @@
+# Tables the last release may fail on after this branch's migrations; read by
+# scripts/check_old_code.py (`pixi run check-old-code`). See "Migrations" in
+# DEVELOPERS.md before adding one: while the release rolls out, the running
+# version fails on that table.
+#
+# An entry counts for the named release only, so it lapses with the next one.
+# Without a reason the check fails.
+#
+# [[exception]]
+# release = "v1.2.3"
+# table = "some_table"
+# reason = "Why the old version may fail here, and what the operator must do."

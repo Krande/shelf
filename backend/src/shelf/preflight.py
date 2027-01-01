@@ -151,8 +151,9 @@ def schema_verdict(revision: str) -> str:
     this build has never heard of - is what every old pod sees for the
     length of a rolling upgrade, after the new release's migration has
     run; failing readiness on it would take the old pods out of service
-    before the new ones are up. Migrations here are additive, so old code
-    keeps working against the newer schema.
+    before the new ones are up. Migrations therefore have to leave the
+    previous release working: see "Migrations" in DEVELOPERS.md, and
+    scripts/check_old_code.py, which CI runs to check it.
     """
     history = _migration_history()
     if history is None:

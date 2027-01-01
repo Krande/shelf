@@ -185,7 +185,8 @@ pushes — is a `@story` function.
 ### CI
 
 CI runs these on every pull request, each as its own status check: lint,
-typecheck, and the backend suite; the frontend's typecheck and unit tests; and
+typecheck, and the backend suite with the
+[old-code check](#migrations); the frontend's typecheck and unit tests; and
 a docs check that the `shelf-cli` install commands point at the version the PR
 will release (see [Releases](#releases)).
 
@@ -622,6 +623,43 @@ at NATS (`SHELF_NATS_URL`) for background processing. The GPU worker is a
 separate image built from `Dockerfile.gpu` and isn't published by CI.
 
 The image bundles the built SPA and serves it from the same origin as the API, and installs the locked pixi environment, so what CI tested is what runs. A Helm chart is in [`deploy/helm/shelf/`](./deploy/helm/shelf/), with [`deploy/examples/values-example.yaml`](./deploy/examples/values-example.yaml) as a starting point. The chart expects a Kubernetes Secret holding at least `SHELF_DATABASE_URL` and `SHELF_SESSION_SECRET_KEY`.
+
+## Migrations
+
+An upgrade migrates first and replaces the pods afterwards. Until then, and for
+as long as a rollout stalls, the previous release runs on the new schema, and
+its readiness check accepts that. So:
+
+- **Add now, stop using, remove in a later release.** A new column is nullable
+  or has a server default. A column or table is dropped only when the last
+  release no longer names it; SQLAlchemy names every generated column of a
+  model in its inserts, even one nobody reads.
+- **Don't hold one busy table while waiting for another**, and don't wait long:
+  queries queue behind a waiting `ALTER TABLE`. Use `run_steps` from
+  `shelf.migration_steps`: one transaction per step, a lock timeout of 3 s, a
+  2 s pause between attempts, and after 45 s an error that names the busy table.
+  The chart's Job makes up to four such runs, about 250 s together, within
+  Helm's default timeout of 5 minutes. A migration that uses it does nothing
+  else, and every step can be repeated (`IF EXISTS`).
+- **Take a database dump before a migration that removes data**, and say in the
+  release notes that it is needed.
+
+`pixi run check-old-code` checks the first rule, and CI runs it: it migrates an
+empty database with your branch and has the last release's models insert, read,
+change and delete rows in every table. It needs Postgres and the git tags; what
+it can't catch is listed at the top of `scripts/check_old_code.py`. A deliberate
+exception goes into `backend/alembic/old_code_exceptions.toml`, with a reason.
+
+`helm rollback` to the previous release needs no downgrade: the chart's
+migration hook doesn't run on a rollback. The old image's own `alembic upgrade
+head` fails, because it doesn't know the newer revision; when going back with
+`helm upgrade`, set `migrations.enabled=false`.
+
+Waiting to be dropped, once the last release no longer names them:
+
+- `attachments.tsv`, `attachment_pages.tsv`, `notes.tsv` (unused since migration
+  0031). Autogenerate proposes this drop for any new revision; leave it out
+  until then.
 
 ## Releases
 

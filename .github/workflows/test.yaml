@@ -45,8 +45,11 @@ jobs:
       SHELF_DATABASE_URL: postgresql+asyncpg://shelf:shelf@localhost:5432/shelf
 
     steps:
+      # The whole history, for the last release tag: check-old-code below
+      # takes that release's source out of git.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: prefix-dev/setup-pixi@f00437f565399d418b0acc85936d12c1fb668347 # v0.10.1
@@ -54,6 +57,10 @@ jobs:
           locked: true
 
       - run: pixi run test
+
+      # An upgrade migrates first and replaces the pods afterwards, so the
+      # last release has to work on this branch's schema.
+      - run: pixi run check-old-code
 
       # The CLI's tests fake the HTTP client, so they need neither the
       # database above nor a running instance. They ride along here

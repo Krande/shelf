@@ -376,6 +376,10 @@ cwd = "backend"
 depends-on = ["test-db-up"]
 description = "Full local run: start Postgres, then run the test suite"
 
+[tasks.check-old-code]
+cmd = "python scripts/check_old_code.py"
+description = "Check that the last release's code still works on this branch's database schema (needs Postgres and the git tags)"
+
 [tasks.fmt]
 cmd = "ruff format backend cli"
 description = "Format Python code"
