@@ -15,11 +15,14 @@ spots:
 3. After the first deploy of the convert worker — Word, PowerPoint and
    image uploads from before it were marked ``skipped`` and never
    rendered. Any convertible upload with no rendering and no failed
-   attempt is queued for conversion, which chains into extraction.
+   attempt is queued for conversion, which chains into extraction. So
+   is one whose conversion is still queued, also when it has an earlier
+   rendering.
 
-The script is idempotent: a row that was already enqueued just gets
-another message, and JetStream's WORK_QUEUE retention drops the
-duplicate once the worker acks the first one.
+Run it when no jobs are waiting. A row whose job is still in the queue
+gets a second message, the queue keeps both, and the file is processed
+twice; a conversion or OCR that runs twice also stores a second copy.
+OCR and outline jobs that were lost are not covered.
 """
 
 from __future__ import annotations
@@ -48,10 +51,9 @@ async def main() -> None:
     #
     # Not limited to PDFs: a converted upload whose extract message was
     # lost is pending too, and the worker reads its rendering. One that
-    # isn't rendered yet is skipped by the worker and queued for
-    # conversion below.
+    # goes to conversion below is taken out again: reading follows it.
     async with session_factory() as db:
-        rows = (
+        pending = (
             await db.execute(
                 select(Attachment.id).where(
                     Attachment.uploaded_at.is_not(None),
@@ -63,18 +65,16 @@ async def main() -> None:
             )
         ).scalars().all()
 
-        # Convertible uploads: filtered in Python because "convertible"
-        # is an extension table, not a column. Only non-PDF rows that
-        # have neither a rendering nor a failed run.
-        candidates = (
+        # Convertible uploads whose conversion is queued or never started.
+        convertible = (
             await db.execute(
-                select(Attachment)
+                select(Attachment, AttachmentProcessing.convert_status)
                 .outerjoin(
                     AttachmentProcessing,
                     AttachmentProcessing.attachment_id == Attachment.id,
                 )
                 .where(
-                    Attachment.content_type != "application/pdf",
+                    conversion.is_convertible_clause(),
                     Attachment.uploaded_at.is_not(None),
                     AttachmentProcessing.convert_status.is_(None)
                     | AttachmentProcessing.convert_status.in_(
@@ -82,17 +82,21 @@ async def main() -> None:
                     ),
                 )
             )
-        ).scalars().all()
-        convertible = [a for a in candidates if conversion.is_convertible(a)]
+        ).tuples().all()
         rendered = await conversion.latest_convert_keys(
-            db, [a.id for a in convertible]
+            db, [a.id for a, _ in convertible]
         )
-        to_convert = [a for a in convertible if a.id not in rendered]
+        # Queued means a new rendering was asked for, so an earlier one
+        # doesn't settle it.
+        to_convert = [
+            a for a, state in convertible if state == "queued" or a.id not in rendered
+        ]
         for att in to_convert:
             att.extraction_status = ExtractionStatus.pending.value
             await extraction.mark_convert_queued(db, att)
         await db.commit()
         convert_ids = [a.id for a in to_convert]
+        rows = sorted(set(pending) - set(convert_ids))
 
     log.info(
         "found %d attachment(s) needing extraction, %d needing conversion",

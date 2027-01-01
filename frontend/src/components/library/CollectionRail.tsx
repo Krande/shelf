@@ -40,6 +40,7 @@ import {
   importArchive,
 } from "@/api/archive";
 import { canEdit, fetchMySpaces } from "@/api/spaces";
+import { carriesFiles } from "@/hooks/useFileDrag";
 import { useResizableWidth } from "@/hooks/useResizableWidth";
 import {
   inheritedProfile,
@@ -51,6 +52,25 @@ import ProfileModal from "./ProfileModal";
 
 /** Drag payload: a JSON array of item ids being filed into a folder. */
 export const ITEM_DRAG_TYPE = "application/x-shelf-items";
+
+/** How long files are held over a closed folder before it opens. */
+const OPEN_AFTER_MS = 600;
+
+/** The look of a place files can be dropped: outlined while they are
+ *  held over the page, filled while they are over the place itself. */
+function dropTargetStyle(takesFiles: boolean, over: boolean) {
+  return {
+    ...(takesFiles
+      ? { outline: "1px dashed var(--color-accent)", outlineOffset: "-1px" }
+      : {}),
+    ...(over
+      ? {
+          backgroundColor:
+            "color-mix(in srgb, var(--color-accent) 25%, transparent)",
+        }
+      : {}),
+  };
+}
 
 interface Selection {
   collection: string | null; // collection id, "unfiled", or null = All Items
@@ -73,6 +93,8 @@ export default function CollectionRail({
   selection,
   onSelect,
   onDropItems,
+  onDropFiles,
+  filesHeld = false,
   itemTypes = [],
 }: {
   slug: string | null;
@@ -81,6 +103,12 @@ export default function CollectionRail({
   /** Documents dragged out of the table and dropped on a folder. Owned
    *  by the page, which files them and reports what failed. */
   onDropItems: (collectionId: string, itemIds: string[]) => void;
+  /** Files dropped from outside: uploaded as new documents, into the
+   *  collection or (null) into none. Left out when the space can't be
+   *  written to; then nothing in the rail takes files. */
+  onDropFiles?: (collectionId: string | null, files: File[]) => void;
+  /** Files are being held over the page, so show what takes them. */
+  filesHeld?: boolean;
   /** Item types on screen, so the profile editor offers their fields
    *  first. */
   itemTypes?: string[];
@@ -459,6 +487,8 @@ export default function CollectionRail({
             label="All Items"
             active={isActive({ view: "library", collection: null })}
             onClick={() => onSelect({ view: "library", collection: null })}
+            filesHeld={filesHeld}
+            onDropFiles={onDropFiles && ((files) => onDropFiles(null, files))}
           />
           <SpecialEntry
             icon={Inbox}
@@ -467,6 +497,8 @@ export default function CollectionRail({
             onClick={() =>
               onSelect({ view: "library", collection: "unfiled" })
             }
+            filesHeld={filesHeld}
+            onDropFiles={onDropFiles && ((files) => onDropFiles(null, files))}
           />
           <SpecialEntry
             icon={Trash2}
@@ -690,6 +722,8 @@ export default function CollectionRail({
               downloadingId={download.isPending ? downloadingId : null}
               onImport={(c) => pickArchive(c.id)}
               onDropItems={onDropItems}
+              filesHeld={filesHeld}
+              onDropFiles={onDropFiles}
               onAddChild={startAdding}
             />
           ))}
@@ -819,21 +853,40 @@ function SpecialEntry({
   label,
   active,
   onClick,
+  filesHeld = false,
+  onDropFiles,
 }: {
   icon: typeof LibraryBig;
   label: string;
   active: boolean;
   onClick: () => void;
+  filesHeld?: boolean;
+  onDropFiles?: (files: File[]) => void;
 }) {
+  const [over, setOver] = useState(false);
   return (
     <button
       onClick={onClick}
+      onDragOver={(e) => {
+        if (!onDropFiles || !carriesFiles(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+        setOver(true);
+      }}
+      onDragLeave={() => setOver(false)}
+      onDrop={(e) => {
+        setOver(false);
+        if (!onDropFiles || !carriesFiles(e)) return;
+        e.preventDefault();
+        onDropFiles(Array.from(e.dataTransfer.files));
+      }}
       className="mb-0.5 flex w-full items-center gap-2 rounded px-2 py-1 text-left hover:opacity-90"
       style={{
         backgroundColor: active
           ? "color-mix(in srgb, var(--color-accent) 15%, transparent)"
           : "transparent",
         color: active ? "var(--color-accent)" : "var(--color-text)",
+        ...dropTargetStyle(filesHeld && !!onDropFiles, over),
       }}
     >
       <Icon className="h-4 w-4" />
@@ -887,6 +940,8 @@ function CollectionNode({
   downloadingId,
   onImport,
   onDropItems,
+  filesHeld = false,
+  onDropFiles,
   onAddChild,
   canEditProfile,
   readOnly = false,
@@ -919,6 +974,10 @@ function CollectionNode({
   onImport: (c: Collection) => void;
   /** Documents dragged from the table onto this folder. */
   onDropItems: (collectionId: string, itemIds: string[]) => void;
+  /** Files are being held over the page. */
+  filesHeld?: boolean;
+  /** Files from outside dropped on this folder; absent when it takes none. */
+  onDropFiles?: (collectionId: string, files: File[]) => void;
   /** Start drafting a collection nested inside this one. */
   onAddChild: (parentId: string) => void;
   /** Whether the caller may change this collection's profile — decided
@@ -939,7 +998,27 @@ function CollectionNode({
     "before" | "after" | "into" | null
   >(null);
 
+  // Files held over a closed folder open it, so a nested one can be
+  // reached without letting go of them.
+  const opensOnHold =
+    filesHeld && dropZone === "into" && hasChildren && !isOpen;
+  useEffect(() => {
+    if (!opensOnHold) return;
+    const timer = setTimeout(() => onToggle(node.id), OPEN_AFTER_MS);
+    return () => clearTimeout(timer);
+    // onToggle is a new function on every render; restarting the wait for
+    // it would keep a folder from ever opening.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [opensOnHold, node.id]);
+
   function handleDragOver(e: React.DragEvent) {
+    if (carriesFiles(e)) {
+      if (readOnly || !onDropFiles) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      setDropZone("into");
+      return;
+    }
     // Documents dropped on a folder only ever mean "file them here",
     // so there is no before/after to aim at — the whole row is one
     // target. An inherited folder takes neither: it belongs to another
@@ -966,6 +1045,13 @@ function CollectionNode({
   }
 
   function handleDrop(e: React.DragEvent) {
+    if (carriesFiles(e)) {
+      setDropZone(null);
+      if (readOnly || !onDropFiles) return;
+      e.preventDefault();
+      onDropFiles(node.id, Array.from(e.dataTransfer.files));
+      return;
+    }
     const dropped = e.dataTransfer.getData(ITEM_DRAG_TYPE);
     if (dropped) {
       setDropZone(null);
@@ -1021,6 +1107,7 @@ function CollectionNode({
                 ? "color-mix(in srgb, var(--color-accent) 15%, transparent)"
                 : "transparent",
           color: active ? "var(--color-accent)" : "var(--color-text)",
+          ...dropTargetStyle(filesHeld && !readOnly && !!onDropFiles, false),
         }}
       >
         {dropZone === "before" && <DropIndicator position="top" />}
@@ -1110,6 +1197,8 @@ function CollectionNode({
               downloadingId={downloadingId}
               onImport={onImport}
               onDropItems={onDropItems}
+              filesHeld={filesHeld}
+              onDropFiles={onDropFiles}
               onAddChild={onAddChild}
               canEditProfile={canEditProfile}
               readOnly={readOnly}

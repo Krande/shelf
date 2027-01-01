@@ -113,10 +113,13 @@ class WorkerDB(Protocol):
         aid: uuid.UUID,
         fields: dict[str, Any] | None = None,
         clear: list[str] | None = None,
+        parent_storage_key: str | None = None,
     ) -> None:
         """Partial UPSERT. Keys present in ``fields`` are written;
         column names listed in ``clear`` are forced to NULL. A cancelled
-        job stays cancelled (``services.processing_state``)."""
+        job stays cancelled, and nothing is written when
+        ``parent_storage_key``, the PDF the report is about, is gone
+        (``services.processing_state``)."""
         ...
 
     async def insert_derivation(
@@ -129,8 +132,8 @@ class WorkerDB(Protocol):
     ) -> DerivationDTO | None:
         """Append a derivation row pointing at a freshly-written
         derived PDF. Returns the row so the caller can log it, or None
-        when the job was cancelled meanwhile: no row was added, and the
-        caller deletes the object."""
+        when the job was cancelled or its parent deleted meanwhile: no
+        row was added, and the caller deletes the object."""
         ...
 
     async def latest_derivation(
@@ -226,6 +229,7 @@ class SqlBackend:
         aid: uuid.UUID,
         fields: dict[str, Any] | None = None,
         clear: list[str] | None = None,
+        parent_storage_key: str | None = None,
     ) -> None:
         from ..db import session_factory
         from ..services import processing_state
@@ -236,7 +240,9 @@ class SqlBackend:
         if not merged:
             return
         async with session_factory() as db:
-            await processing_state.write_worker_fields(db, aid, merged)
+            await processing_state.write_worker_fields(
+                db, aid, merged, parent_storage_key
+            )
             await db.commit()
 
     async def insert_derivation(
@@ -264,7 +270,9 @@ class SqlBackend:
             created_at=now,
         )
         async with session_factory() as db:
-            if not await processing_state.may_store_copy(db, aid, kind):
+            if not await processing_state.may_store_copy(
+                db, aid, kind, parent_storage_key
+            ):
                 return None
             db.add(row)
             await db.commit()
@@ -390,6 +398,7 @@ class HttpBackend:
         aid: uuid.UUID,
         fields: dict[str, Any] | None = None,
         clear: list[str] | None = None,
+        parent_storage_key: str | None = None,
     ) -> None:
         import httpx
 
@@ -397,6 +406,8 @@ class HttpBackend:
         body = _serialize_for_json(body)
         if clear:
             body["clear"] = list(clear)
+        if parent_storage_key is not None:
+            body["parent_storage_key"] = parent_storage_key
         async with httpx.AsyncClient(timeout=self._timeout) as c:
             r = await c.post(
                 f"{self._base}/api/v1/worker/processing/{aid}",

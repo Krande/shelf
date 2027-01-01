@@ -1,6 +1,7 @@
 import { useRef, useState, type DragEvent, type ChangeEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
+import { carriesFiles, useFileDrag } from "@/hooks/useFileDrag";
 import {
   BookOpen,
   Download,
@@ -61,6 +62,7 @@ export default function AttachmentsList({
   const qc = useQueryClient();
   const nav = useNavigate();
   const [dragActive, setDragActive] = useState(false);
+  const filesHeld = useFileDrag();
   const [error, setError] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -131,17 +133,20 @@ export default function AttachmentsList({
   return (
     <section
       onDragOver={(e) => {
-        if (readOnly) return;
+        if (readOnly || !carriesFiles(e)) return;
         e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
         setDragActive(true);
       }}
       onDragLeave={() => setDragActive(false)}
       onDrop={readOnly ? undefined : onDrop}
       className="rounded border p-2"
       style={{
-        borderColor: dragActive
-          ? "var(--color-accent)"
-          : "var(--color-border)",
+        borderColor:
+          dragActive || (filesHeld && !readOnly)
+            ? "var(--color-accent)"
+            : "var(--color-border)",
+        borderStyle: filesHeld && !readOnly ? "dashed" : undefined,
         backgroundColor: dragActive
           ? "color-mix(in srgb, var(--color-accent) 6%, transparent)"
           : "transparent",

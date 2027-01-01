@@ -17,6 +17,7 @@ This README is about *using* shelf — the web interface and the `shelf` CLI. Ru
 - Search over item metadata and the text extracted from each PDF page, with fuzzy title matching. The landing page searches every space you can read at once — your own shelf, spaces shared with you, and the ones those subscribe to — listing each document once no matter how many of those reach it, with a filter for taking a noisy library back out.
 - Background OCR and text extraction, so scanned PDFs become searchable too. Originals are kept; OCR output becomes a new version you can switch between.
 - Upload Word, PowerPoint, spreadsheet or image files and they are converted to PDF in the background — read, searched, OCR'd and annotated like any other PDF, while downloading still gives back the file you put in.
+- Drag files from the desktop onto a collection, or onto the open list. Every place that takes them is outlined while they are held over the page, and a closed collection opens when they rest on it.
 - Export to BibTeX, CSL-JSON, and Zotero RDF — the last optionally bundled as a ZIP with the files, in the layout Zotero's own translator produces.
 - Bulk select, bulk add-to-collection, and a ZIP download that serves each document's current best version.
 - Download a selection, a collection or a whole space as a re-importable archive: the original PDFs in their collection folders, plus an `index.json` with each document's metadata, tags and collections, and optionally your own notes and highlights and standard revision links. Import it into any space on any instance; re-importing is idempotent. The format is versioned and specified in [docs/archive-format.md](docs/archive-format.md).
@@ -31,7 +32,7 @@ installable on its own with [pixi](https://pixi.sh):
 
 ```sh
 pixi global install shelf-cli \
-  --git https://github.com/Krande/shelf.git --subdirectory cli --tag v0.20.1
+  --git https://github.com/Krande/shelf.git --subdirectory cli --tag v0.21.0
 ```
 
 The tag is the shelf release the client belongs to; it is kept at the latest

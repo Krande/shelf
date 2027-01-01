@@ -17,6 +17,11 @@ and falls back to ``attachments.storage_key`` when no OCR has run.
 The ``parent_storage_key`` column on the new derivation row records
 which one was used, so the lineage stays explicit.
 
+A generated outline replaces whatever bookmarks the input has. One that
+nobody asked for is therefore never queued for a document with bookmarks
+of its own, neither by the extraction worker nor after an OCR run
+(``queue_outline_after_ocr``); a run the user asks for always goes ahead.
+
 Output: a new derived PDF written to a fresh storage key (never
 overwrites). The previous inventory remains in storage for
 side-by-side comparison — important when iterating on either
@@ -27,6 +32,7 @@ makes the new row the default view automatically.
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
 import statistics
@@ -37,8 +43,10 @@ from typing import Any
 import obstore
 
 from .. import config
-from ..services import storage
-from ._db_client import get_db, pdf_base_key
+from ..services import queue, storage
+from ..services.pdf_quality import count_pypdf_outline
+from ._db_client import WorkerDB, get_db, pdf_base_key
+from ._text import storable_text
 
 log = logging.getLogger("shelf.worker.outline")
 
@@ -63,6 +71,78 @@ def _engine_label() -> str:
     """Versioned identifier persisted to ``outline_engine`` so the UI
     can show which build handled this run."""
     return f"pymupdf-fontheuristic shelf/{config.settings.image_tag}"
+
+
+async def queue_outline_after_ocr(aid: uuid.UUID, source: bytes) -> bool:
+    """Queue an outline job for a finished OCR run, if one is wanted.
+
+    ``source`` is the PDF the OCR started from: the upload or its
+    rendering, never a copy with a generated outline, so any bookmarks in
+    it are the document's own. Those are kept, unless
+
+    * an outline is already asked for. The job may never have been
+      published; one that is running may have read the PDF from before
+      this OCR, and drops its result when it finds the newer copy; or
+    * there is a generated copy from before. The reader prefers it over
+      any OCR copy, so left as it is it would hide the new one.
+
+    Otherwise the row is not touched. Returns whether a job was queued.
+    """
+    db = get_db()
+    if await asyncio.to_thread(_has_bookmarks, source):
+        proc = await db.get_processing(aid)
+        asked_for = proc is not None and proc.outline_status in (
+            "queued",
+            "running",
+        )
+        if not asked_for and await db.latest_derivation(aid, "outline") is None:
+            return False
+    await db.upsert_processing(aid, {"outline_status": "queued"})
+    await queue.publish_outline(aid)
+    return True
+
+
+def _has_bookmarks(body: bytes) -> bool:
+    """Counted like the extraction worker does; unreadable is "no"."""
+    from pypdf import PdfReader
+
+    try:
+        reader = PdfReader(io.BytesIO(body), strict=False)
+        return count_pypdf_outline(reader.outline) > 0
+    except Exception:
+        log.exception("outline read failed")
+        return False
+
+
+async def _current_input(db: WorkerDB, aid: uuid.UUID, base_key: str) -> str:
+    """The PDF an outline is made from: the newest OCR copy, else
+    ``base_key``, the upload or a converted upload's rendering."""
+    latest = await db.latest_derivation(aid, "ocr")
+    return base_key if latest is None else latest.storage_key
+
+
+async def _superseded(
+    db: WorkerDB, aid: uuid.UUID, parent_key: str, base_key: str
+) -> bool:
+    """Whether the PDF a run has read is no longer the one to outline:
+    there is a newer OCR copy, or the OCR copy it read was deleted by
+    restoring the upload.
+
+    The status can't tell: another run may have set it to ``running``
+    again. Such a run ends without a result and leaves the status alone.
+    The OCR queues an outline of its new copy, and the restore cancels the
+    job, unless it is asked for again. A new rendering of a converted
+    upload doesn't count, since nothing queues one after it.
+    """
+    return await _current_input(db, aid, base_key) != parent_key
+
+
+async def _has_outline_of(
+    db: WorkerDB, aid: uuid.UUID, parent_key: str
+) -> bool:
+    """Whether the newest outlined copy was made from this PDF."""
+    latest = await db.latest_derivation(aid, "outline")
+    return latest is not None and latest.parent_storage_key == parent_key
 
 
 async def outline_attachment(attachment_id: str | uuid.UUID) -> None:
@@ -90,28 +170,52 @@ async def outline_attachment(attachment_id: str | uuid.UUID) -> None:
         log.info("outline cancelled before pickup for %s; skipping", aid)
         return
 
-    await db.upsert_processing(
-        aid,
-        {"outline_status": "running", "outline_engine": _engine_label()},
-    )
-
     # Prefer the latest OCR'd version as input — it's the one whose
     # text layer is freshest and whose bookmarks the user will see.
     # Fall back to the original PDF (or a converted upload's rendering)
     # when no OCR derivation exists yet.
-    parent_key = base_key
-    latest_ocr = await db.latest_derivation(aid, "ocr")
-    if latest_ocr is not None:
-        parent_key = latest_ocr.storage_key
+    parent_key = await _current_input(db, aid, base_key)
+
+    if (
+        existing_proc
+        and existing_proc.outline_status == "done"
+        and await _has_outline_of(db, aid, parent_key)
+    ):
+        # Every request sets ``queued`` first, so this is a second message
+        # for a job that has been done: extraction publishes a queued
+        # outline again in case the first was lost. ``done`` alone isn't
+        # enough: a run from before an OCR may have written it over the
+        # ``queued`` of the job that follows the OCR.
+        log.info("outline already made for %s; skipping", aid)
+        return
+
+    await db.upsert_processing(
+        aid,
+        {"outline_status": "running", "outline_engine": _engine_label()},
+        parent_storage_key=parent_key,
+    )
 
     body = await _fetch_body(parent_key)
     new_body, outline_json = await asyncio.to_thread(_build_outline, body)
 
+    if await _superseded(db, aid, parent_key, base_key):
+        log.info("outline of %s is of a superseded PDF; dropped", aid)
+        return
+
     # Cancel-after-running mirror of the OCR worker: drop the result
     # if the user asked for cancel mid-compute. Outline runs are
     # short, but the same shape keeps the cancel UX consistent.
+    # ``done`` without an outline of this PDF comes from a run that read
+    # an older one; this result is still wanted.
     check = await db.get_processing(aid)
-    if check and check.outline_status != "running":
+    if (
+        check
+        and check.outline_status != "running"
+        and not (
+            check.outline_status == "done"
+            and not await _has_outline_of(db, aid, parent_key)
+        )
+    ):
         log.info(
             "outline result discarded for %s (status=%s); cancelled mid-run",
             aid,
@@ -120,9 +224,19 @@ async def outline_attachment(attachment_id: str | uuid.UUID) -> None:
         return
 
     if new_body is None:
+        previous = await db.latest_derivation(aid, "outline")
+        if previous is not None and previous.parent_storage_key != parent_key:
+            # The reader would keep showing the previous outlined copy,
+            # made from an older PDF. Supersede it with the current one.
+            new_body = body
+
+    if new_body is None:
         # No headings detected — don't write an empty derivation, just
         # mark done with outline_json=[] so the SPA shows "no outline".
         # The upstream PDF stays the current view.
+        if await _superseded(db, aid, parent_key, base_key):
+            log.info("outline of %s is of a superseded PDF; dropped", aid)
+            return
         await db.upsert_processing(
             aid,
             {
@@ -131,12 +245,18 @@ async def outline_attachment(attachment_id: str | uuid.UUID) -> None:
                 "outline_completed_at": datetime.now(UTC),
                 "outline_json": [],
             },
+            parent_storage_key=parent_key,
         )
         log.info("outline complete for %s; no headings detected", aid)
         return
 
     new_key = storage.derived_key(att.storage_key, "outline")
     await _put_body(new_key, new_body)
+    # Again, as late as possible: storing a large PDF takes a while.
+    if await _superseded(db, aid, parent_key, base_key):
+        log.info("outline of %s is of a superseded PDF; dropped", aid)
+        await storage.delete_objects([new_key])
+        return
     stored = await db.insert_derivation(
         aid,
         kind="outline",
@@ -146,7 +266,12 @@ async def outline_attachment(attachment_id: str | uuid.UUID) -> None:
     )
     if stored is None:
         await storage.delete_objects([new_key])
-        log.info("outline result discarded for %s; cancelled while storing", aid)
+        log.info("outline result discarded for %s; called off while storing", aid)
+        return
+    if await _superseded(db, aid, parent_key, base_key):
+        # Too late to take the row back, but the job the OCR queues makes
+        # a newer one, and a restore has deleted it. Leave the status to them.
+        log.info("outline of %s is of a superseded PDF; not done yet", aid)
         return
 
     await db.upsert_processing(
@@ -157,6 +282,7 @@ async def outline_attachment(attachment_id: str | uuid.UUID) -> None:
             "outline_completed_at": datetime.now(UTC),
             "outline_json": outline_json,
         },
+        parent_storage_key=parent_key,
     )
     log.info(
         "outline complete for %s; %d top-level entries, parent=%s",
@@ -233,7 +359,9 @@ def _extract_spans(doc: Any) -> list[dict[str, Any]]:
         )["blocks"]
         for block in blocks:
             for line in block.get("lines", []):
-                merged = "".join(s["text"] for s in line.get("spans", []))
+                merged = storable_text(
+                    "".join(s["text"] for s in line.get("spans", []))
+                )
                 if not merged.strip():
                     continue
                 first = line["spans"][0]

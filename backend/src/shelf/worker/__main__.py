@@ -17,6 +17,7 @@ in ``shelf.worker.{extract,ocr,outline}`` so this module stays small
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -25,9 +26,14 @@ import sys
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from .. import config
 from ..services import queue as queue_svc
+
+if TYPE_CHECKING:
+    from nats.js import JetStreamContext
+    from nats.js.api import ConsumerConfig
 
 log = logging.getLogger("shelf.worker")
 
@@ -43,6 +49,10 @@ MAX_DELIVERIES = 3
 # (multi-minute on big PDFs), short enough that a crashed pod
 # doesn't sit on a message for an hour.
 ACK_WAIT_SECONDS = 60 * 60
+# Pause after a failed fetch before the consumer is checked and fetched
+# from again. Doubles up to the maximum while the queue stays broken.
+REPAIR_PAUSE_SECONDS = 1.0
+REPAIR_PAUSE_MAX_SECONDS = 30.0
 
 
 Handler = Callable[[str], Awaitable[None]]
@@ -162,6 +172,49 @@ def _selected_consumers() -> list[ConsumerSpec]:
     return out
 
 
+def _consumer_config(spec: ConsumerSpec) -> ConsumerConfig:
+    from nats.js.api import AckPolicy, ConsumerConfig
+
+    return ConsumerConfig(
+        durable_name=spec.durable,
+        filter_subject=spec.subject,
+        ack_policy=AckPolicy.EXPLICIT,
+        max_deliver=MAX_DELIVERIES,
+        ack_wait=ACK_WAIT_SECONDS,
+    )
+
+
+async def _bind(js: JetStreamContext, spec: ConsumerSpec) -> object:
+    """A pull subscription to the spec's consumer, which must exist."""
+    return await js.pull_subscribe_bind(
+        consumer=spec.durable, stream=queue_svc.STREAM_NAME
+    )
+
+
+async def _repair(spec: ConsumerSpec) -> object:
+    """Make whatever is missing of connection, stream and consumer, and
+    return a new subscription. Raises when it can't.
+
+    What exists is left alone. The consumer is looked up first because
+    add_consumer would update it; two workers that both find it missing
+    make the same one, which the server takes as one.
+    """
+    from nats.js.errors import NotFoundError
+
+    js = await queue_svc._connect(deadline=queue_svc.CONNECT_DEADLINE_SECONDS)
+    if js is None:
+        raise RuntimeError("no queue configured")
+    await queue_svc.ensure_stream(js)
+    try:
+        await js.consumer_info(queue_svc.STREAM_NAME, spec.durable)
+    except NotFoundError:
+        await js.add_consumer(
+            stream=queue_svc.STREAM_NAME, config=_consumer_config(spec)
+        )
+        log.warning("[%s] consumer was missing; made it again", spec.name)
+    return await _bind(js, spec)
+
+
 async def _run() -> None:
     if not config.settings.nats_url:
         log.error(
@@ -196,8 +249,6 @@ async def _run() -> None:
     # across pod restarts. add_consumer is create-or-update, so
     # bumping MAX_DELIVERIES here updates existing durables on next
     # boot without manual cleanup.
-    from nats.js.api import AckPolicy, ConsumerConfig
-
     runtime: list[
         tuple[ConsumerSpec, object, Handler, TerminalMarker]
     ] = []
@@ -205,20 +256,9 @@ async def _run() -> None:
         handler = _load_callable(spec.handler_path)
         terminal = _load_callable(spec.terminal_path)
         await js.add_consumer(
-            stream=queue_svc.STREAM_NAME,
-            config=ConsumerConfig(
-                durable_name=spec.durable,
-                filter_subject=spec.subject,
-                ack_policy=AckPolicy.EXPLICIT,
-                max_deliver=MAX_DELIVERIES,
-                ack_wait=ACK_WAIT_SECONDS,
-            ),
+            stream=queue_svc.STREAM_NAME, config=_consumer_config(spec)
         )
-        psub = await js.pull_subscribe_bind(
-            consumer=spec.durable,
-            stream=queue_svc.STREAM_NAME,
-        )
-        runtime.append((spec, psub, handler, terminal))
+        runtime.append((spec, await _bind(js, spec), handler, terminal))
 
     stop = asyncio.Event()
 
@@ -255,14 +295,7 @@ async def _run() -> None:
 
     await asyncio.gather(
         *[
-            _consume_loop(
-                spec.name,
-                psub,
-                spec.fetch_batch,
-                handler,
-                terminal,
-                stop,
-            )
+            _consume_loop(spec, psub, handler, terminal, stop)
             for spec, psub, handler, terminal in runtime
         ]
     )
@@ -275,26 +308,58 @@ async def _run() -> None:
 
 
 async def _consume_loop(
-    name: str,
+    spec: ConsumerSpec,
     psub: object,
-    batch: int,
     handler: Handler,
     terminal: TerminalMarker,
     stop: asyncio.Event,
 ) -> None:
+    pause = REPAIR_PAUSE_SECONDS
     while not stop.is_set():
+        msgs: list[object] = []
         try:
             msgs = await psub.fetch(  # type: ignore[attr-defined]
-                batch=batch, timeout=FETCH_TIMEOUT
+                batch=spec.fetch_batch, timeout=FETCH_TIMEOUT
             )
         except TimeoutError:
+            pass  # nothing waiting
+        except Exception as e:
+            # A missing stream or consumer, a closed connection, or a
+            # server that isn't ready: the same answer for each.
+            log.warning(
+                "[%s] fetch failed (%s: %s); checking the consumer in %gs",
+                spec.name,
+                type(e).__name__,
+                e,
+                pause,
+            )
+            await _wait(stop, pause)
+            pause = min(pause * 2, REPAIR_PAUSE_MAX_SECONDS)
+            if stop.is_set():
+                return
+            try:
+                fresh = await _repair(spec)
+            except Exception as err:
+                log.warning(
+                    "[%s] could not restore the consumer: %s: %s",
+                    spec.name,
+                    type(err).__name__,
+                    err,
+                )
+                continue
+            with contextlib.suppress(Exception):
+                await psub.unsubscribe()  # type: ignore[attr-defined]
+            psub = fresh
             continue
-        except Exception:
-            log.exception("[%s] fetch failed", name)
-            await asyncio.sleep(1.0)
-            continue
+        pause = REPAIR_PAUSE_SECONDS
         for msg in msgs:
-            await _process(name, msg, handler, terminal)
+            await _process(spec.name, msg, handler, terminal)
+
+
+async def _wait(stop: asyncio.Event, seconds: float) -> None:
+    """Sleep, but wake up for a shutdown."""
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(stop.wait(), seconds)
 
 
 async def _process(
@@ -311,7 +376,7 @@ async def _process(
         attachment_id = data["attachment_id"]
     except Exception:
         log.exception("[%s] malformed message; ack-and-drop", name)
-        await msg.ack()  # type: ignore[attr-defined]
+        await _answer(name, msg.ack())  # type: ignore[attr-defined]
         return
 
     metadata = msg.metadata  # type: ignore[attr-defined]
@@ -319,7 +384,6 @@ async def _process(
 
     try:
         await handler(attachment_id)
-        await msg.ack()  # type: ignore[attr-defined]
     except Exception:
         log.exception(
             "[%s] failed for %s (delivery %d)",
@@ -339,9 +403,20 @@ async def _process(
                     name,
                     attachment_id,
                 )
-            await msg.ack()  # type: ignore[attr-defined]
+            await _answer(name, msg.ack())  # type: ignore[attr-defined]
         else:
-            await msg.nak(delay=10)  # type: ignore[attr-defined]
+            await _answer(name, msg.nak(delay=10))  # type: ignore[attr-defined]
+    else:
+        await _answer(name, msg.ack())  # type: ignore[attr-defined]
+
+
+async def _answer(name: str, answer: Awaitable[None]) -> None:
+    """Send an ack or nak. A connection that closed during the job makes
+    it fail; that says nothing about the job and must not end the loop."""
+    try:
+        await answer
+    except Exception as e:
+        log.warning("[%s] ack or nak not sent: %s: %s", name, type(e).__name__, e)
 
 
 def _report_failure(name: str, attachment_id: str, *, terminal: bool) -> None:

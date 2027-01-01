@@ -185,7 +185,8 @@ pushes — is a `@story` function.
 ### CI
 
 CI runs these on every pull request, each as its own status check: lint,
-typecheck, and the backend suite; the frontend's typecheck and unit tests; and
+typecheck, and the backend suite with the
+[old-code check](#migrations); the frontend's typecheck and unit tests; and
 a docs check that the `shelf-cli` install commands point at the version the PR
 will release (see [Releases](#releases)).
 
@@ -229,7 +230,8 @@ SHELF_ADMIN_EMAILS=["you@example.com"]
 
 # The API checks its dependencies once at startup and refuses to serve if
 # one is misconfigured - see "Startup checks" below. Set to false only to
-# start the app without them on purpose.
+# start the app without them on purpose; dev login and the session secret
+# are checked either way.
 SHELF_PREFLIGHT_ENABLED=true
 
 # NATS JetStream, for the background workers. Empty disables job publishing;
@@ -251,11 +253,14 @@ so a missing rule breaks them and nothing reaches the server), that the
 browser-facing store endpoint is not plaintext when the app is served over
 HTTPS, and that every OIDC issuer resolves a discovery document.
 
-Two checks look at configuration alone. Dev login is refused unless
-`SHELF_PUBLIC_BASE_URL` is a localhost URL; this one runs first, and also
-with `SHELF_PREFLIGHT_ENABLED=false`. The built-in development
-`SHELF_SESSION_SECRET_KEY` is refused unless dev login is on for such a
-localhost instance.
+Two checks look at configuration alone. They run first, before any
+dependency is waited for, and also with `SHELF_PREFLIGHT_ENABLED=false`; no
+setting turns them off. Dev login is refused unless `SHELF_PUBLIC_BASE_URL`
+is a localhost URL. The built-in development `SHELF_SESSION_SECRET_KEY` is
+public, and an empty or blank one is trivially guessed, so anyone could forge
+a login with either: both are refused unless `SHELF_PUBLIC_BASE_URL` is a
+localhost URL, and there they also need dev login on or
+`SHELF_PREFLIGHT_ENABLED=false`.
 
 Failures that look transient - connection refused, timeout, 5xx - are
 retried before giving up, so a dependency that is slow to start does not
@@ -266,11 +271,12 @@ become a crash loop. Configuration faults are not retried.
 an outage takes an instance out of rotation rather than restarting it.
 Its `queue` field reports NATS (`connected`, `idle` before the first
 publish, `unreachable`, or `disabled`) without connecting. An unreachable
-queue makes `status` read `degraded` but still answers 200: job state lives
-on the database row, so the instance keeps serving and the jobs wait.
+queue makes `status` read `degraded` but still answers 200: the instance keeps
+serving, and the rows record which jobs are due. Those jobs were not sent, and
+nothing sends them when the queue is back; see [Background workers](#background-workers).
 
-Set `SHELF_PREFLIGHT_ENABLED=false` to start without them (the dev-login
-check still runs).
+Set `SHELF_PREFLIGHT_ENABLED=false` to start without the dependency checks
+(the two configuration checks still run).
 
 ### Embedding
 
@@ -370,7 +376,7 @@ the migration Job. `issueReporting.allowedHosts` sets the Forgejo allow-list.
 
 ## OIDC / SSO
 
-Providers are a JSON list and none is special-cased — Authentik, Keycloak, Entra ID, Google, or anything else OIDC-compliant. Endpoints come from `{issuer}/.well-known/openid-configuration`.
+Providers are a JSON list and none is special-cased — Authentik, Keycloak, Entra ID, Google, or anything else OIDC-compliant. Endpoints come from `{issuer}/.well-known/openid-configuration`, and the `issuer` in that document has to be the configured one (a trailing slash doesn't matter): the login client refuses any other, so the API doesn't start with it. Two settings that cause it are Entra ID with a domain name or `common` where the tenant ID belongs, and Authentik with one issuer shared by all applications instead of one per provider.
 
 ```
 SHELF_OIDC_PROVIDERS='[{"name":"authentik","issuer":"https://authentik.example.com/application/o/shelf/","client_id":"...","client_secret":"..."}]'
@@ -472,9 +478,43 @@ bucket policy or lifecycle rule can address one space's objects without going
 through the database. Existing objects keep their original keys and are not
 rewritten; keys are stored per row, so both layouts coexist.
 
+## Storage report
+
+`pixi run storage-report` compares the bucket with the database and reports the
+stored files no row names, with their number and size. It changes nothing,
+neither in the bucket nor in the database. In a deployment, run it inside the
+API's container, which has the settings it needs:
+
+```sh
+kubectl exec deploy/<release>-shelf-api -c api -- python -m shelf.scripts.storage_report
+```
+
+| Group | Means |
+|---|---|
+| in use | a row names the object, or it is the `.original` copy of an upload that has a row |
+| no row yet, too recent to judge | younger than `--min-age-hours` (default 24, at least 1), or stored since the oldest transaction still open began: its row may be about to be committed |
+| no row names these | left over, for example from an upload or a worker job that failed after storing its file |
+| the attachment's row names another key | nothing uses the object, but it **may be the only copy of the file** |
+| may not be Shelf's | in a space this database doesn't have, an unknown attachment in the old `items/…` layout, or a name Shelf doesn't give; another installation may own them |
+| second copies | `<key>.original` beside its upload: identical, not proved identical, or different, in which case it is the only copy of the original |
+
+A second copy counts as identical when both have the same size and the same
+MD5-based ETag. Where the ETags prove nothing, `--verify` downloads both files
+and compares them. `--keys` lists the keys, and `--json` prints the report as
+JSON.
+
+The report can't see unfinished multipart uploads, or old versions in a bucket
+that keeps them. And if the database is a clone, or was restored from an older
+dump, files stored since then look unused although they aren't.
+
+There is no report, only a message and exit code 1, when the store or the
+database can't be read to the end, when the database holds no attachment, or
+when its role can't see the transactions of other roles (connect as the API
+does).
+
 ## Background workers
 
-Jobs go to NATS JetStream and are consumed by `python -m shelf.worker`, running from the same image as the API. Job state also lives on the database row, so a worker being down delays work rather than losing it.
+Jobs go to NATS JetStream and are consumed by `python -m shelf.worker`, running from the same image as the API. Waiting jobs stay in the queue, so a worker being down delays work rather than losing it. Job state also lives on the database row, but a worker only acts on messages: a row whose message is lost or was never sent isn't picked up by itself.
 
 `pixi run up` starts NATS and a worker alongside the API and the SPA, so a local
 stack processes uploads end-to-end: upload a PDF (or a Word file, a deck, a
@@ -510,7 +550,8 @@ the rendering or the upload. **Restore original** in the reader's processing men
 everyone, and keeps the `convert` one. It sets both statuses to `cancelled`, so
 that the extraction it queues reads the upload's own text again without starting
 OCR or the outline, and a run still under way drops its result
-(`shelf.services.processing_state`). Asking for either by hand works as before.
+(`shelf.services.processing_state`). Asking for either by hand works as before;
+an outline run that has read a deleted OCR copy drops its result even then.
 
 Nothing writes to an upload, so there is no second copy of it. Older versions
 did rewrite PDFs in place and kept the uploaded bytes at `<storage_key>.original`
@@ -524,9 +565,15 @@ all via `pixi run up --no-worker`.
 
 Anything uploaded while no queue was running has a row but no message, so
 nothing ever told the worker about it. `pixi run up` re-publishes those on every
-start (idempotent — WorkQueue retention drops the duplicate once acked), and
-`pixi run backfill-extract` does the same by hand. A PDF stuck at
+start, and `pixi run backfill-extract` does the same by hand. A file whose job is
+still waiting in the queue then gets a second one and is processed twice (a
+conversion or OCR stores a second copy), so run it when no jobs wait. A PDF stuck at
 `extraction_status = 'pending'` with no worker running is exactly this case.
+
+If the NATS server loses its data (storage lost, stream or consumer deleted), the
+API and the workers make the stream and the consumers again by themselves and
+new jobs run. The jobs that were waiting in the lost stream are not sent again:
+their rows stay `queued` (`pending` for extraction).
 
 - **CPU tier** — text extraction, PDF quality scoring, Tesseract OCR, outline generation (a PyMuPDF font heuristic). Runs anywhere.
 - **GPU tier** — olmOCR for documents the CPU tier scores as poor. Built separately from `Dockerfile.gpu` (`pixi run gpu-image-build`) because it pulls a multi-GB Torch/CUDA stack.
@@ -591,6 +638,43 @@ at NATS (`SHELF_NATS_URL`) for background processing. The GPU worker is a
 separate image built from `Dockerfile.gpu` and isn't published by CI.
 
 The image bundles the built SPA and serves it from the same origin as the API, and installs the locked pixi environment, so what CI tested is what runs. A Helm chart is in [`deploy/helm/shelf/`](./deploy/helm/shelf/), with [`deploy/examples/values-example.yaml`](./deploy/examples/values-example.yaml) as a starting point. The chart expects a Kubernetes Secret holding at least `SHELF_DATABASE_URL` and `SHELF_SESSION_SECRET_KEY`.
+
+## Migrations
+
+An upgrade migrates first and replaces the pods afterwards. Until then, and for
+as long as a rollout stalls, the previous release runs on the new schema, and
+its readiness check accepts that. So:
+
+- **Add now, stop using, remove in a later release.** A new column is nullable
+  or has a server default. A column or table is dropped only when the last
+  release no longer names it; SQLAlchemy names every generated column of a
+  model in its inserts, even one nobody reads.
+- **Don't hold one busy table while waiting for another**, and don't wait long:
+  queries queue behind a waiting `ALTER TABLE`. Use `run_steps` from
+  `shelf.migration_steps`: one transaction per step, a lock timeout of 3 s, a
+  2 s pause between attempts, and after 45 s an error that names the busy table.
+  The chart's Job makes up to four such runs, about 250 s together, within
+  Helm's default timeout of 5 minutes. A migration that uses it does nothing
+  else, and every step can be repeated (`IF EXISTS`).
+- **Take a database dump before a migration that removes data**, and say in the
+  release notes that it is needed.
+
+`pixi run check-old-code` checks the first rule, and CI runs it: it migrates an
+empty database with your branch and has the last release's models insert, read,
+change and delete rows in every table. It needs Postgres and the git tags; what
+it can't catch is listed at the top of `scripts/check_old_code.py`. A deliberate
+exception goes into `backend/alembic/old_code_exceptions.toml`, with a reason.
+
+`helm rollback` to the previous release needs no downgrade: the chart's
+migration hook doesn't run on a rollback. The old image's own `alembic upgrade
+head` fails, because it doesn't know the newer revision; when going back with
+`helm upgrade`, set `migrations.enabled=false`.
+
+Waiting to be dropped, once the last release no longer names them:
+
+- `attachments.tsv`, `attachment_pages.tsv`, `notes.tsv` (unused since migration
+  0031). Autogenerate proposes this drop for any new revision; leave it out
+  until then.
 
 ## Releases
 

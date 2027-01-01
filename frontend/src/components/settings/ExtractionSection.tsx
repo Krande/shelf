@@ -64,7 +64,7 @@ const BUCKETS: BucketDef[] = [
     key: "empty",
     label: "Empty / scanned",
     description:
-      "PDF parsed but no text recovered. Likely a scan needing OCR.",
+      "Document read but no text recovered. Likely a scan needing OCR.",
     rescanByDefault: false,
     Icon: CircleSlash,
     tone: "muted",
@@ -73,6 +73,15 @@ const BUCKETS: BucketDef[] = [
     key: "failed",
     label: "Failed",
     description: "Extraction errored after redelivery cap. Inspect, then retry.",
+    rescanByDefault: false,
+    Icon: AlertCircle,
+    tone: "warn",
+  },
+  {
+    key: "skipped",
+    label: "Not converted",
+    description:
+      "No PDF to read: the conversion failed or never ran. Rescan converts it.",
     rescanByDefault: false,
     Icon: AlertCircle,
     tone: "warn",
@@ -97,12 +106,13 @@ function formatDate(s: string | null): string {
 }
 
 /**
- * Settings panel for the PDF body-text extraction pipeline.
+ * Settings panel for the body-text extraction pipeline.
  *
  * Surfaces the per-status counts, lets the user drill into any
- * bucket to see the actual rows, and exposes two action buttons:
- * "Rescan needed" (re-enqueues pending + never-extracted) and a
- * per-row rescan that bypasses status checks.
+ * bucket to see the actual rows, and exposes three actions:
+ * "Rescan needed" (re-enqueues pending + never-extracted), "Retry
+ * failed" (failed extractions and conversions) and a per-row rescan
+ * that bypasses status checks.
  */
 export default function ExtractionSection() {
   const qc = useQueryClient();
@@ -117,17 +127,18 @@ export default function ExtractionSection() {
     enabled: openBucket !== null,
   });
 
+  // A rescan can start a conversion, which the processing panel shows.
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ["extraction"] });
+    qc.invalidateQueries({ queryKey: ["processing"] });
+  };
   const rescan = useMutation({
-    mutationFn: () => rescanExtraction(),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["extraction"] });
-    },
+    mutationFn: rescanExtraction,
+    onSuccess: refresh,
   });
   const rescanOne = useMutation({
     mutationFn: rescanOneAttachment,
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["extraction"] });
-    },
+    onSuccess: refresh,
   });
 
   const toRescan = useMemo(() => {
@@ -137,6 +148,8 @@ export default function ExtractionSection() {
       0,
     );
   }, [stats.data]);
+  const toRetry = stats.data ? stats.data.failed + stats.data.skipped : 0;
+  const retrying = rescan.isPending && rescan.variables !== undefined;
 
   return (
     <section
@@ -148,17 +161,41 @@ export default function ExtractionSection() {
     >
       <div className="mb-3 flex items-center justify-between">
         <div>
-          <h2 className="text-sm font-medium">PDF text extraction</h2>
+          <h2 className="text-sm font-medium">Text extraction</h2>
           <p
             className="mt-0.5 text-xs"
             style={{ color: "var(--color-text-muted)" }}
           >
-            Body text from each PDF feeds the "PDF body" search scope.
+            Body text from each PDF and each file converted to one feeds the
+            "PDF body" search scope.
             Empty rows are likely scans that need OCR.
           </p>
         </div>
+        <div className="flex shrink-0 gap-2">
         <button
-          onClick={() => rescan.mutate()}
+          onClick={() => rescan.mutate(["failed", "skipped"])}
+          disabled={rescan.isPending || toRetry === 0}
+          className="flex items-center gap-2 rounded border px-3 py-1.5 text-xs hover:opacity-80 disabled:opacity-50"
+          style={{
+            borderColor: "var(--color-border)",
+            color: "var(--color-text)",
+          }}
+          title={
+            toRetry === 0
+              ? "Nothing failed"
+              : `Read or convert ${toRetry} attachment${toRetry === 1 ? "" : "s"} again`
+          }
+        >
+          {retrying ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <RefreshCw className="h-3.5 w-3.5" />
+          )}
+          Retry failed
+          {toRetry > 0 && ` (${toRetry})`}
+        </button>
+        <button
+          onClick={() => rescan.mutate(undefined)}
           disabled={rescan.isPending || toRescan === 0}
           className="flex items-center gap-2 rounded border px-3 py-1.5 text-xs hover:opacity-80 disabled:opacity-50"
           style={{
@@ -171,7 +208,7 @@ export default function ExtractionSection() {
               : `Re-enqueue ${toRescan} attachment${toRescan === 1 ? "" : "s"}`
           }
         >
-          {rescan.isPending ? (
+          {rescan.isPending && !retrying ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
           ) : (
             <RefreshCw className="h-3.5 w-3.5" />
@@ -179,6 +216,7 @@ export default function ExtractionSection() {
           Rescan needed
           {toRescan > 0 && ` (${toRescan})`}
         </button>
+        </div>
       </div>
 
       {rescan.data && (
@@ -194,8 +232,8 @@ export default function ExtractionSection() {
           {rescan.data.selected !== rescan.data.enqueued && (
             <>
               {" "}
-              The remainder will be picked up automatically — the
-              row state was already reset to pending.
+              The rest are pending without a job: rescan them again
+              from the Pending list.
             </>
           )}
         </p>

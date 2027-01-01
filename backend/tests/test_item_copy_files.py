@@ -24,8 +24,10 @@ from shelf.models import (
     AttachmentProcessing,
 )
 from shelf.services import queue, storage
+from shelf.worker import extract, outline
 
 from .helpers import login, store_upload
+from .test_outline_after_ocr import _pdf, _status
 
 PDF = "application/pdf"
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -101,9 +103,12 @@ async def _file(
     proc: dict[str, Any] | None = None,
     made: tuple[str, ...] = (),
     made_at: datetime = T0,
+    bodies: dict[str, bytes] | None = None,
 ) -> uuid.UUID:
     """A source file in the given state; `made` are its renderings, each
-    produced from the one before."""
+    produced from the one before. `bodies` are the stored objects by kind,
+    `live` being the upload, where a placeholder won't do."""
+    bodies = bodies or {}
     r = await client.post(
         f"/api/items/{item_id}/attachments",
         json={"filename": filename, "content_type": content_type},
@@ -111,7 +116,7 @@ async def _file(
     aid = uuid.UUID(r.json()["attachment"]["id"])
     if not uploaded:
         return aid
-    key = await store_upload(aid, b"live")
+    key = await store_upload(aid, bodies.get("live", b"live"))
     async with session_factory() as db:
         att = await db.get(Attachment, aid)
         assert att is not None
@@ -126,7 +131,9 @@ async def _file(
         parent = key
         for kind in made:
             derived = storage.derived_key(key, kind)
-            await obstore.put_async(storage.get_store(), derived, kind.encode())
+            await obstore.put_async(
+                storage.get_store(), derived, bodies.get(kind, kind.encode())
+            )
             db.add(
                 AttachmentDerivation(
                     attachment_id=aid,
@@ -341,6 +348,87 @@ async def test_jobs_under_way_are_sent_once(
     assert sent == [(kind, copy.att.id) for kind in jobs]
     assert copy.proc is not None
     assert "running" not in (copy.proc.ocr_status, copy.proc.outline_status)
+
+
+async def _scan_with_unread_ocr(
+    client: AsyncClient,
+    item_id: str,
+    bookmarks: int,
+    *,
+    outline_status: str,
+    needs_outline: bool = True,
+    made: tuple[str, ...] = ("ocr",),
+) -> uuid.UUID:
+    """OCR done, its text not read yet. The bookmarks are in the OCR copy
+    only, so counting them means having read that one."""
+    toc = [[1, f"Part {n}", n] for n in range(1, bookmarks + 1)]
+    return await _file(
+        client, item_id, "scan.pdf", PDF,
+        status="empty", extracted_at=T0,
+        proc={
+            "needs_ocr": True,
+            "ocr_status": "done",
+            "needs_outline": needs_outline,
+            "outline_status": outline_status,
+        },
+        made=made, made_at=LATER,
+        # Long enough for few bookmarks to count as a missing outline.
+        bodies={"live": _pdf(pages=40), "ocr": _pdf(toc, pages=40)},
+    )
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+@pytest.mark.parametrize("needs_outline", [True, False])
+@pytest.mark.parametrize("bookmarks", [0, 1, 5])
+async def test_extracting_the_copy_goes_on_to_the_outline_it_waits_for(
+    client: AsyncClient,
+    item_id: str,
+    sent: list[tuple[str, uuid.UUID]],
+    bookmarks: int,
+    needs_outline: bool,
+    status: str,
+) -> None:
+    """The copy leaves the outline to the extraction, which has to send it
+    even if the OCR copy has bookmarks enough not to need one."""
+    source = await _scan_with_unread_ocr(
+        client, item_id, bookmarks,
+        outline_status=status, needs_outline=needs_outline,
+    )
+
+    copy = await _copy(client, item_id)
+    assert sent == [("extract", copy.att.id)]
+    assert await _status(copy.att.id) == "queued"
+
+    sent.clear()
+    await extract.extract_attachment(copy.att.id)
+    assert sent == [("outline", copy.att.id)]
+    async with session_factory() as db:
+        proc = await db.get(AttachmentProcessing, copy.att.id)
+        assert proc is not None and proc.toc_entry_count == bookmarks
+
+    await outline.outline_attachment(copy.att.id)
+    assert await _status(copy.att.id) == "done"
+    assert await _status(source) == status
+
+
+@pytest.mark.parametrize("bookmarks", [0, 1, 5])
+async def test_extracting_the_copy_does_not_repeat_a_finished_outline(
+    client: AsyncClient,
+    item_id: str,
+    sent: list[tuple[str, uuid.UUID]],
+    bookmarks: int,
+) -> None:
+    await _scan_with_unread_ocr(
+        client, item_id, bookmarks, outline_status="done", made=("ocr", "outline")
+    )
+
+    copy = await _copy(client, item_id)
+    assert sent == [("extract", copy.att.id)]
+
+    sent.clear()
+    await extract.extract_attachment(copy.att.id)
+    assert sent == []
+    assert await _status(copy.att.id) == "done"
 
 
 async def test_an_extracted_pdf_needs_no_job(

@@ -383,7 +383,7 @@ async def _post_derivation(
         json={
             "kind": kind,
             "storage_key": storage_key,
-            "parent_storage_key": "unused",
+            "parent_storage_key": await _storage_key(token, client, att_id),
             "engine": "test/1",
         },
     )

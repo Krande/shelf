@@ -21,6 +21,9 @@ export type ProcessingBucket =
   | "outline_running"
   | "outline_done"
   | "outline_failed"
+  | "convert_queued"
+  | "convert_running"
+  | "convert_failed"
   | "not_assessed"
   | "all";
 
@@ -37,8 +40,13 @@ export interface ProcessingStats {
   outline_running: number;
   outline_done: number;
   outline_failed: number;
+  convert_queued: number;
+  convert_running: number;
+  convert_failed: number;
   assessed: number;
   not_assessed: number;
+  /** PDFs and the files shelf converts to one: the sum of `assessed`,
+   *  `not_assessed` and the three `convert_*` counts. */
   total_pdfs: number;
 }
 
@@ -61,6 +69,11 @@ export interface ProcessingAttachment {
   outline_status: ProcessingStatus;
   outline_engine: string | null;
   outline_completed_at: string | null;
+  /** `untouched` for a PDF, which needs no conversion. */
+  convert_status: ProcessingStatus;
+  convert_error: string | null;
+  /** Whether there is a PDF to OCR or outline: the upload, or a rendering. */
+  has_pdf: boolean;
   assessed_at: string | null;
   progress_done: number | null;
   progress_total: number | null;

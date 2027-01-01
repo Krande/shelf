@@ -39,6 +39,7 @@ import obstore
 from .. import config
 from ..services import conversion, queue, storage
 from ._db_client import get_db
+from ._text import storable_text
 
 log = logging.getLogger("shelf.worker.convert")
 
@@ -131,7 +132,12 @@ async def convert_attachment(attachment_id: str | uuid.UUID) -> None:
         # Kept on the row so the uploader sees why; the status stays
         # `running` until the redelivery cap turns it `failed`.
         await db.upsert_processing(
-            aid, {"convert_error": f"{type(e).__name__}: {e}"[:_ERROR_CHARS]}
+            aid,
+            {
+                "convert_error": storable_text(f"{type(e).__name__}: {e}")[
+                    :_ERROR_CHARS
+                ]
+            },
         )
         raise
 

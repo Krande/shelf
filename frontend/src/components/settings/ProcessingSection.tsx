@@ -12,6 +12,7 @@ import {
   Clock,
   FileSearch,
   Loader2,
+  RefreshCw,
   ScanText,
   Sparkles,
   XOctagon,
@@ -26,6 +27,7 @@ import {
   type ProcessingBucket,
   type ProcessingStats,
 } from "@/api/processing";
+import { rescanOneAttachment } from "@/api/extraction";
 
 const ACTIVE_STATUSES = new Set(["queued", "running"]);
 
@@ -40,6 +42,30 @@ interface BucketDef {
 }
 
 const BUCKETS: BucketDef[] = [
+  {
+    key: "convert_queued",
+    label: "Conversion queued",
+    description: "Waiting to be converted to PDF.",
+    Icon: Clock,
+    tone: "info",
+    count: (s) => s.convert_queued,
+  },
+  {
+    key: "convert_running",
+    label: "Conversion running",
+    description: "Worker is converting this file to PDF right now.",
+    Icon: Loader2,
+    tone: "info",
+    count: (s) => s.convert_running,
+  },
+  {
+    key: "convert_failed",
+    label: "Conversion failed",
+    description: "No PDF could be made. See the reason, then try again.",
+    Icon: AlertCircle,
+    tone: "bad",
+    count: (s) => s.convert_failed,
+  },
   {
     key: "needs_ocr",
     label: "Needs OCR",
@@ -68,7 +94,7 @@ const BUCKETS: BucketDef[] = [
   {
     key: "ocr_running",
     label: "OCR running",
-    description: "Worker is OCRing this PDF right now.",
+    description: "Worker is OCRing this document right now.",
     Icon: Loader2,
     tone: "info",
     count: (s) => s.ocr_running,
@@ -92,7 +118,7 @@ const BUCKETS: BucketDef[] = [
   {
     key: "outline_running",
     label: "Outline running",
-    description: "Marker is processing this PDF.",
+    description: "Marker is processing this document.",
     Icon: Loader2,
     tone: "info",
     count: (s) => s.outline_running,
@@ -108,7 +134,7 @@ const BUCKETS: BucketDef[] = [
   {
     key: "not_assessed",
     label: "Not assessed",
-    description: "Extract worker hasn't run against this row yet.",
+    description: "Not read yet, or never converted.",
     Icon: FileSearch,
     tone: "muted",
     count: (s) => s.not_assessed,
@@ -134,12 +160,12 @@ function formatRatio(n: number | null): string {
 }
 
 /**
- * Settings panel for the post-extraction pipeline (OCR + outline).
+ * Settings panel for conversion to PDF, OCR and outlines.
  *
  * Per-bucket counts come from /api/me/processing/stats; clicking a
  * bucket loads the attachment list for it and exposes per-row
  * "Re-OCR" / "Generate outline" buttons that hit the manual trigger
- * endpoints. Useful when the auto-trigger missed a doc or after a
+ * endpoints, or "Convert again" where a conversion failed. Useful when the auto-trigger missed a doc or after a
  * worker pod failure.
  */
 export default function ProcessingSection() {
@@ -167,6 +193,14 @@ export default function ProcessingSection() {
       qc.invalidateQueries({ queryKey: ["processing"] });
     },
   });
+  // The single-file rescan, which renders a converted file from the top.
+  const convertMutate = useMutation({
+    mutationFn: rescanOneAttachment,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["processing"] });
+      qc.invalidateQueries({ queryKey: ["extraction"] });
+    },
+  });
   const cancelMutate = useMutation({
     mutationFn: ({
       id,
@@ -189,14 +223,14 @@ export default function ProcessingSection() {
       }}
     >
       <div className="mb-3">
-        <h2 className="text-sm font-medium">PDF post-processing</h2>
+        <h2 className="text-sm font-medium">Document processing</h2>
         <p
           className="mt-0.5 text-xs"
           style={{ color: "var(--color-text-muted)" }}
         >
-          OCR re-runs (Tesseract) and outline generation (Marker) for
-          PDFs whose extracted text is sparse or whose embedded ToC is
-          missing. The extract worker auto-flags candidates; use the
+          Conversion of other files to PDF, OCR re-runs (Tesseract) and
+          outline generation (Marker) for documents whose extracted text
+          is sparse or whose embedded ToC is missing. The extract worker auto-flags candidates; use the
           buttons here to force a run on anything it skipped.
         </p>
       </div>
@@ -209,6 +243,11 @@ export default function ProcessingSection() {
       {stats.error && (
         <p className="text-xs" style={{ color: "#ef4444" }}>
           Failed to load stats: {(stats.error as Error).message}
+        </p>
+      )}
+      {convertMutate.error && (
+        <p className="mb-2 text-xs" style={{ color: "#ef4444" }}>
+          Failed to convert again: {(convertMutate.error as Error).message}
         </p>
       )}
       {stats.data && (
@@ -241,7 +280,7 @@ export default function ProcessingSection() {
                     )}
                     <Icon
                       className={`h-3.5 w-3.5${
-                        b.key === "ocr_running" || b.key === "outline_running"
+                        b.key.endsWith("_running")
                           ? " animate-spin"
                           : ""
                       }`}
@@ -303,6 +342,10 @@ export default function ProcessingSection() {
                             ? cancelMutate.variables?.id
                             : null
                         }
+                        convertPending={
+                          convertMutate.isPending ? convertMutate.variables : null
+                        }
+                        onConvert={(id) => convertMutate.mutate(id)}
                         onOcr={(id) => ocrMutate.mutate(id)}
                         onOutline={(id) => outlineMutate.mutate(id)}
                         onCancel={(id, job) => cancelMutate.mutate({ id, job })}
@@ -324,6 +367,8 @@ function ProcessingTable({
   ocrPending,
   outlinePending,
   cancelPending,
+  convertPending,
+  onConvert,
   onOcr,
   onOutline,
   onCancel,
@@ -332,6 +377,8 @@ function ProcessingTable({
   ocrPending: string | null | undefined;
   outlinePending: string | null | undefined;
   cancelPending: string | null | undefined;
+  convertPending: string | null | undefined;
+  onConvert: (id: string) => void;
   onOcr: (id: string) => void;
   onOutline: (id: string) => void;
   onCancel: (id: string, job: "ocr" | "outline") => void;
@@ -367,6 +414,7 @@ function ProcessingTable({
               <div style={{ color: "var(--color-text-muted)" }}>
                 {row.filename}
               </div>
+              <Conversion row={row} />
             </td>
             <td
               className="px-3 py-1.5 font-mono"
@@ -454,6 +502,26 @@ function ProcessingTable({
             </td>
             <td className="px-3 py-1.5 text-right">
               <div className="flex justify-end gap-2">
+                {(row.convert_status === "failed" ||
+                  (!row.has_pdf && !ACTIVE_STATUSES.has(row.convert_status))) && (
+                  <button
+                    onClick={() => onConvert(row.id)}
+                    disabled={convertPending === row.id}
+                    title="Convert this file to PDF again, then read it"
+                    className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:opacity-80 disabled:opacity-50"
+                    style={{
+                      borderColor: "var(--color-border)",
+                      color: "var(--color-text)",
+                    }}
+                  >
+                    {convertPending === row.id ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3 w-3" />
+                    )}
+                    {row.convert_status === "failed" ? "Convert again" : "Convert"}
+                  </button>
+                )}
                 {ACTIVE_STATUSES.has(row.ocr_status) ? (
                   <button
                     onClick={() => onCancel(row.id, "ocr")}
@@ -472,7 +540,7 @@ function ProcessingTable({
                     )}
                     Cancel
                   </button>
-                ) : (
+                ) : row.has_pdf && (
                   <button
                     onClick={() => onOcr(row.id)}
                     disabled={ocrPending === row.id}
@@ -509,7 +577,7 @@ function ProcessingTable({
                     )}
                     Cancel
                   </button>
-                ) : (
+                ) : row.has_pdf && (
                   <button
                     onClick={() => onOutline(row.id)}
                     disabled={outlinePending === row.id}
@@ -534,6 +602,27 @@ function ProcessingTable({
         ))}
       </tbody>
     </table>
+    </div>
+  );
+}
+
+/** Where the conversion to PDF stands, unless it is done or not needed. */
+function Conversion({ row }: { row: ProcessingAttachment }) {
+  if (row.convert_status === "untouched" || row.convert_status === "done") {
+    return null;
+  }
+  const failed = row.convert_status === "failed";
+  return (
+    <div
+      className="mt-0.5 whitespace-pre-wrap break-words text-[10px]"
+      style={{
+        maxWidth: "24rem",
+        color: failed ? "#ef4444" : "var(--color-text-muted)",
+      }}
+    >
+      Conversion {row.convert_status}
+      {row.convert_error &&
+        (failed ? `: ${row.convert_error}` : `; last attempt: ${row.convert_error}`)}
     </div>
   );
 }

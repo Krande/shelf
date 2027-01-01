@@ -6,7 +6,6 @@ from typing import Any
 from sqlalchemy import (
     BigInteger,
     Boolean,
-    Computed,
     DateTime,
     Float,
     ForeignKey,
@@ -16,9 +15,9 @@ from sqlalchemy import (
     Text,
     Uuid,
 )
-from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
-from sqlalchemy.orm import Mapped, deferred, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import UUIDPK, Base, Timestamps, utcnow
 
@@ -36,7 +35,8 @@ class ExtractionStatus(StrEnum):
     extracted = "extracted"
     empty = "empty"
     failed = "failed"
-    skipped = "skipped"  # non-PDF content type
+    # Nothing to read: a file shelf can't convert, or whose conversion failed.
+    skipped = "skipped"
 
 
 class Attachment(UUIDPK, Timestamps, Base):
@@ -53,9 +53,8 @@ class Attachment(UUIDPK, Timestamps, Base):
 
     Full-text columns (`text_content`, `text_chars`, `extracted_at`,
     `extraction_status`) are written by the extraction worker after
-    the upload completes. The Postgres-side `tsv` GENERATED column +
-    GIN index back the ?scope=fulltext search path; we don't model it
-    here because it's never read or written from Python.
+    the upload completes. The ?scope=fulltext search doesn't read them:
+    it matches the per-page text in `attachment_pages`.
     """
 
     __tablename__ = "attachments"
@@ -95,21 +94,6 @@ class Attachment(UUIDPK, Timestamps, Base):
         DateTime(timezone=True), nullable=True
     )
     extraction_status: Mapped[str | None] = mapped_column(String, nullable=True)
-    # Postgres GENERATED ALWAYS column. `Computed(... persisted=True)`
-    # tells SQLAlchemy not to include `tsv` in INSERT/UPDATE statements
-    # — Postgres rejects writes to generated columns. Deferred so the
-    # bytes don't load on every selectinload.
-    tsv: Mapped[Any] = deferred(
-        mapped_column(
-            "tsv",
-            TSVECTOR,
-            Computed(
-                "to_tsvector('english', coalesce(text_content,''))",
-                persisted=True,
-            ),
-            nullable=True,
-        )
-    )
 
     __table_args__ = (Index("ix_attachments_sha256", "sha256"),)
 
@@ -236,10 +220,11 @@ class AttachmentDerivation(Base):
 class AttachmentPage(Base):
     """One row per PDF page, populated by the extraction worker.
 
-    Powers the per-page snippet endpoint: the page-scoped `tsv` GIN
-    index lets a single websearch_to_tsquery match return ranked rows
-    with their `page_number` already attached, so the UI can deep-link
-    each snippet straight to that page in the reader.
+    Powers full-text search and the per-page snippet endpoint: a
+    substring match on `text`, backed by a trigram GIN index (migration
+    0020), returns rows with their `page_number` already attached, so
+    the UI can deep-link each snippet straight to that page in the
+    reader.
 
     Cascades on attachment delete; no separate id — the (attachment_id,
     page_number) pair is the natural primary key.
@@ -260,14 +245,3 @@ class AttachmentPage(Base):
     # rows written before the worker started capturing dims.
     width_pts: Mapped[float | None] = mapped_column(Float, nullable=True)
     height_pts: Mapped[float | None] = mapped_column(Float, nullable=True)
-    tsv: Mapped[Any] = deferred(
-        mapped_column(
-            "tsv",
-            TSVECTOR,
-            Computed(
-                "to_tsvector('english', coalesce(text,''))",
-                persisted=True,
-            ),
-            nullable=True,
-        )
-    )

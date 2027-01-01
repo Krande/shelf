@@ -13,10 +13,12 @@ export interface ExtractionStats {
   empty: number;
   failed: number;
   pending: number;
+  /** Files with no PDF to read: their conversion failed or never ran. */
   skipped: number;
-  /** Rows whose `extraction_status` is NULL — typically PDFs that
+  /** Rows whose `extraction_status` is NULL — typically uploads that
    *  predate the extraction pipeline. */
   missing: number;
+  /** PDFs and the files shelf converts to one. */
   total_pdfs: number;
 }
 
@@ -69,6 +71,7 @@ export function listExtractionAttachments(
  * the array to include rows with no status set yet (pre-feature
  * uploads). Omit `statuses` entirely for the default selector
  * (pending + null), which is what the "Rescan needed" button uses.
+ * A file is converted again when its conversion failed or never ran.
  */
 export function rescanExtraction(
   statuses?: (ExtractionStatusValue | null)[],

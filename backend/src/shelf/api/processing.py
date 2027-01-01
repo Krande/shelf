@@ -1,7 +1,7 @@
-"""Admin endpoints for the PDF post-extraction pipeline.
+"""Admin endpoints for the document processing pipeline.
 
 Surfaces the ``attachment_processing`` table to the SPA: per-bucket
-counts (needs OCR / needs outline / OCR queued / outline running …),
+counts (needs OCR / needs outline / OCR queued / conversion failed …),
 a paginated listing, and POST endpoints that manually re-enqueue
 a row through OCR (Phase B) or outline generation (Phase C).
 
@@ -69,11 +69,11 @@ async def _audit(
         details=details,
     )
 
-PDF_CONTENT_TYPE = "application/pdf"
 
 # Processing-bucket keys. Same vocabulary as the schema's *_status
 # columns plus aggregate views. ``not_assessed`` covers attachments
-# that don't have a processing row yet (extract worker hasn't run).
+# the extract worker hasn't read yet although their PDF is there, or
+# whose conversion never started.
 ProcessingFilter = Literal[
     "needs_ocr",
     "needs_outline",
@@ -85,15 +85,24 @@ ProcessingFilter = Literal[
     "outline_running",
     "outline_done",
     "outline_failed",
+    "convert_queued",
+    "convert_running",
+    "convert_failed",
     "not_assessed",
     "all",
 ]
 
 
 class ProcessingStats(BaseModel):
-    """Counts of attachments in each processing bucket. Mutually-
-    exclusive ones (e.g. ocr_queued vs ocr_done) sum to total assessed
-    rows; needs_ocr / needs_outline overlap any state."""
+    """Counts of documents (PDFs and the files shelf converts to one) in
+    each processing bucket.
+
+    Every document is in one stage, so ``total_pdfs`` is the sum of
+    ``assessed``, ``not_assessed``, ``convert_queued``,
+    ``convert_running`` and ``convert_failed``. A file whose conversion
+    waits, runs or failed is counted there only, also when it was read
+    before. The five ocr_* counts sum to ``total_pdfs`` too, and so do
+    the outline_* ones; needs_ocr / needs_outline overlap any state."""
 
     needs_ocr: int
     needs_outline: int
@@ -107,6 +116,9 @@ class ProcessingStats(BaseModel):
     outline_running: int
     outline_done: int
     outline_failed: int
+    convert_queued: int
+    convert_running: int
+    convert_failed: int
     assessed: int
     not_assessed: int
     total_pdfs: int
@@ -131,6 +143,11 @@ class ProcessingAttachment(BaseModel):
     outline_status: str
     outline_engine: str | None
     outline_completed_at: datetime | None
+    # ``untouched`` for a PDF, which needs no conversion.
+    convert_status: str
+    convert_error: str | None
+    # Whether there is a PDF to OCR or outline: the upload, or a rendering.
+    has_pdf: bool
     assessed_at: datetime | None
     progress_done: int | None
     progress_total: int | None
@@ -142,18 +159,28 @@ class TriggerResult(BaseModel):
     enqueued: bool
 
 
-def _scoped_pdf_attachments() -> Any:
-    return (
-        select(Attachment, Item.data["title"].astext.label("item_title"))
-        .join(Item, Item.id == Attachment.item_id)
-        .join(Space, Space.id == Item.space_id)
+def _stage() -> Any:
+    """The one stage a document is in; see ``ProcessingStats``. Needs the
+    left join on ``AttachmentProcessing``."""
+    convert = AttachmentProcessing.convert_status
+    return case(
+        (AttachmentProcessing.attachment_id.is_(None), "not_assessed"),
+        (convert == "queued", "convert_queued"),
+        (convert == "running", "convert_running"),
+        (convert == "failed", "convert_failed"),
+        # The converter made this row; nothing has read the PDF yet.
+        (
+            (convert == "done") & AttachmentProcessing.assessed_at.is_(None),
+            "not_assessed",
+        ),
+        else_="assessed",
     )
 
 
 def _scope_filter(stmt: Any, user_id: uuid.UUID) -> Any:
     return stmt.where(
         Space.id.in_(readable_space_ids(user_id)),
-        Attachment.content_type == PDF_CONTENT_TYPE,
+        conversion.is_document_clause(),
         Attachment.uploaded_at.is_not(None),
     )
 
@@ -163,7 +190,7 @@ async def stats(
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> ProcessingStats:
-    """Counts of PDF attachments in each processing bucket. The
+    """Counts of documents in each processing bucket. The
     join is left so attachments without an ``attachment_processing``
     row land in ``not_assessed`` and the user knows their backfill
     is incomplete."""
@@ -184,10 +211,20 @@ async def stats(
         (AttachmentProcessing.outline_status == "failed", "failed"),
         else_="untouched",
     )
+    stage = _stage()
     stmt = (
         select(
             func.count(Attachment.id).label("total"),
-            func.count(AttachmentProcessing.attachment_id).label("assessed"),
+            *(
+                func.count(case((stage == name, 1))).label(name)
+                for name in (
+                    "assessed",
+                    "not_assessed",
+                    "convert_queued",
+                    "convert_running",
+                    "convert_failed",
+                )
+            ),
             func.coalesce(
                 func.sum(
                     case(
@@ -256,13 +293,11 @@ async def stats(
         )
         .where(
             Space.id.in_(readable_space_ids(user.id)),
-            Attachment.content_type == PDF_CONTENT_TYPE,
+            conversion.is_document_clause(),
             Attachment.uploaded_at.is_not(None),
         )
     )
     row = (await db.execute(stmt)).one()
-    total = int(row.total or 0)
-    assessed = int(row.assessed or 0)
     return ProcessingStats(
         needs_ocr=int(row.needs_ocr),
         needs_outline=int(row.needs_outline),
@@ -276,9 +311,12 @@ async def stats(
         outline_running=int(row.outline_running),
         outline_done=int(row.outline_done),
         outline_failed=int(row.outline_failed),
-        assessed=assessed,
-        not_assessed=total - assessed,
-        total_pdfs=total,
+        convert_queued=row.convert_queued,
+        convert_running=row.convert_running,
+        convert_failed=row.convert_failed,
+        assessed=row.assessed,
+        not_assessed=row.not_assessed,
+        total_pdfs=row.total,
     )
 
 
@@ -293,10 +331,10 @@ async def list_attachments(
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[ProcessingAttachment]:
-    """Paginated list of PDF attachments + their processing row.
+    """Paginated list of documents + their processing row.
 
     Filter via ``bucket`` to match the home-screen counts. ``all``
-    returns every PDF including unassessed ones (with their
+    returns every document including unassessed ones (with their
     processing fields nulled out)."""
     stmt = (
         select(
@@ -333,12 +371,14 @@ async def list_attachments(
         stmt = stmt.where(AttachmentProcessing.outline_status == "done")
     elif bucket == "outline_failed":
         stmt = stmt.where(AttachmentProcessing.outline_status == "failed")
-    elif bucket == "not_assessed":
-        stmt = stmt.where(AttachmentProcessing.attachment_id.is_(None))
-    # else "all": no extra filter
+    elif bucket != "all":
+        stmt = stmt.where(_stage() == bucket)
 
     stmt = stmt.order_by(Attachment.uploaded_at.desc()).limit(limit).offset(offset)
     rows = (await db.execute(stmt)).all()
+    rendered = await conversion.latest_convert_keys(
+        db, [att.id for att, _title, _proc in rows]
+    )
     out: list[ProcessingAttachment] = []
     for att, item_title, proc in rows:
         out.append(
@@ -364,6 +404,12 @@ async def list_attachments(
                 outline_engine=proc.outline_engine if proc else None,
                 outline_completed_at=(
                     proc.outline_completed_at if proc else None
+                ),
+                convert_status=proc.convert_status if proc else "untouched",
+                convert_error=proc.convert_error if proc else None,
+                has_pdf=(
+                    att.id in rendered
+                    or conversion.is_pdf(att.content_type, att.filename)
                 ),
                 assessed_at=proc.assessed_at if proc else None,
                 progress_done=proc.progress_done if proc else None,

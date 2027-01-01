@@ -21,10 +21,11 @@ the name has none):
 from __future__ import annotations
 
 import uuid
+from itertools import batched
 from pathlib import PurePosixPath
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, and_, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import Attachment, AttachmentDerivation
@@ -32,6 +33,9 @@ from ..models import Attachment, AttachmentDerivation
 PDF_CONTENT_TYPE = "application/pdf"
 
 Route = Literal["office", "image"]
+
+# Ids per IN list: asyncpg sends at most 32,767 parameters a statement.
+IN_BATCH = 5000
 
 # Derivation kind the convert worker writes.
 CONVERT_KIND = "convert"
@@ -143,24 +147,84 @@ def is_convertible(att: Attachment) -> bool:
     return route_for(att.filename, att.content_type) is not None
 
 
+# ── the same rules in SQL ─────────────────────────────────────────────────
+#
+# Built from the tables above, for queries over more rows than should be
+# loaded to ask. `tests/test_document_rules.py` holds the two forms together.
+
+# What `str.strip()` strips.
+_WHITESPACE = (
+    "\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _lower(text: ColumnElement[str]) -> ColumnElement[str]:
+    """Lower case for ASCII only, whatever the database's locale: some map
+    a dotted capital I to a plain i, which would make a name match here
+    and not in Python."""
+    return func.lower(text.collate("C"))
+
+
+def _extension_sql() -> ColumnElement[str]:
+    """`extension` of the attachment's filename."""
+    path = func.replace(_lower(Attachment.filename.expression), "\\", "/")
+    # A path's name ignores slashes and "." components at its end.
+    path = func.regexp_replace(path, r"(/\.?)+$", "")
+    # The last dot counts when the name has something on both sides of it.
+    return func.coalesce(func.substring(path, r"[^/](\.[^./]+)$"), "")
+
+
+def _bare_type_sql() -> ColumnElement[str]:
+    """`_bare_type` of the attachment's content type."""
+    declared = func.split_part(_lower(Attachment.content_type.expression), ";", 1)
+    return func.btrim(declared, _WHITESPACE)
+
+
+def is_pdf_clause() -> ColumnElement[bool]:
+    """`is_pdf` as a condition on `Attachment`."""
+    declared = _bare_type_sql()
+    return or_(
+        declared == PDF_CONTENT_TYPE,
+        and_(declared.in_(sorted(_GENERIC_TYPES)), _extension_sql() == ".pdf"),
+    )
+
+
+def is_convertible_clause() -> ColumnElement[bool]:
+    """`is_convertible` as a condition on `Attachment`."""
+    return and_(
+        not_(is_pdf_clause()),
+        or_(
+            _extension_sql().in_(sorted(_FORMATS)),
+            _bare_type_sql().in_(sorted(_BY_CONTENT_TYPE)),
+        ),
+    )
+
+
+def is_document_clause() -> ColumnElement[bool]:
+    """A PDF, or a file shelf converts to one: everything that is read,
+    OCRed and outlined."""
+    return or_(is_pdf_clause(), is_convertible_clause())
+
+
 async def latest_convert_keys(
     db: AsyncSession, attachment_ids: list[uuid.UUID]
 ) -> dict[uuid.UUID, str]:
     """Newest ``convert`` derivation's storage key per attachment, for
     the attachments that have one."""
-    if not attachment_ids:
-        return {}
-    rows = await db.execute(
-        select(AttachmentDerivation.attachment_id, AttachmentDerivation.storage_key)
-        .where(
-            AttachmentDerivation.attachment_id.in_(attachment_ids),
-            AttachmentDerivation.kind == CONVERT_KIND,
-        )
-        .order_by(AttachmentDerivation.created_at.desc())
-    )
     out: dict[uuid.UUID, str] = {}
-    for aid, key in rows.all():
-        out.setdefault(aid, key)
+    for batch in batched(attachment_ids, IN_BATCH):
+        rows = await db.execute(
+            select(AttachmentDerivation.attachment_id, AttachmentDerivation.storage_key)
+            .where(
+                AttachmentDerivation.attachment_id.in_(batch),
+                AttachmentDerivation.kind == CONVERT_KIND,
+            )
+            .order_by(AttachmentDerivation.created_at.desc())
+        )
+        for aid, key in rows.all():
+            out.setdefault(aid, key)
     return out
 
 

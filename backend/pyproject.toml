@@ -1,6 +1,6 @@
 [project]
 name = "shelf"
-version = "0.20.1"
+version = "0.21.0"
 description = "Web library and document management server"
 requires-python = ">=3.12"
 # No dependency list, by design: pixi.toml and pixi.lock decide every package
@@ -59,9 +59,9 @@ ignore_missing_imports = true
 # in pixi.toml's `gpu` feature and are deliberately absent from the default
 # (and CI) environment — shelf.worker.olmocr_runner lazy-imports them inside its entry
 # points precisely so the CPU image never installs them. fitz (PyMuPDF) *is*
-# installed but ships no py.typed marker. Neither case is something a type
-# annotation here can resolve, so the imports are exempted rather than left to
-# fail the run on every machine that isn't a GPU host.
+# installed but ships no py.typed marker, and nor does fontTools. Neither case
+# is something a type annotation here can resolve, so the imports are exempted
+# rather than left to fail the run on every machine that isn't a GPU host.
 [[tool.mypy.overrides]]
-module = ["torch.*", "transformers.*", "olmocr.*", "fitz.*"]
+module = ["torch.*", "transformers.*", "olmocr.*", "fitz.*", "fontTools.*"]
 ignore_missing_imports = true

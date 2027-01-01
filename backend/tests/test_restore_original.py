@@ -570,6 +570,114 @@ async def test_a_run_under_way_brings_nothing_back(
     assert await _served(admin, aid) == RECOGNISED
 
 
+# Whether the removed copy has headings, and what the restore comes right
+# before: the run's first write, its two checks for a newer PDF, the new row
+# (only with headings), and the finished status.
+STEPS = [
+    (headings, step, nth)
+    for headings in (True, False)
+    for step, nth in (
+        ("upsert_processing", 1),
+        ("latest_derivation", 2),
+        ("latest_derivation", 3),
+        ("insert_derivation", 1),
+        ("upsert_processing", 2),
+    )
+    if headings or step != "insert_derivation"
+]
+
+
+@pytest.mark.parametrize("backend", ["sql", "api"])
+@pytest.mark.parametrize("second_worker", [True, False])
+@pytest.mark.parametrize(("headings", "step", "nth"), STEPS)
+async def test_an_outline_asked_for_again_is_not_replaced_by_an_older_run(
+    admin: AsyncClient,
+    jobs: list[Job],
+    monkeypatch: pytest.MonkeyPatch,
+    api_backend: _db_client.HttpBackend,
+    headings: bool,
+    step: str,
+    nth: int,
+    second_worker: bool,
+    backend: str,
+) -> None:
+    """A run has read an OCR copy. That is removed, and an outline of the
+    upload asked for, which a second worker finishes before the first run
+    goes on, or which waits until the first has ended."""
+    upload = _pdf("uploaded")
+    aid = await _upload(admin, upload)
+    await _add_copy(aid, "ocr", RECOGNISED if headings else SCAN)
+    url = f"/api/attachments/{aid}/processing/outline"
+    assert (await admin.post(url)).status_code == 200
+    jobs.clear()
+
+    db = _db_client.SqlBackend() if backend == "sql" else api_backend
+    monkeypatch.setattr(outline, "get_db", lambda: db)
+    real = getattr(db, step)
+    delete = storage.delete_objects
+    removed: list[str] = []
+    calls = 0
+
+    async def later(keys: Any) -> None:
+        removed.extend(keys)
+
+    async def interrupted(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == nth:
+            # A slow store: the first run can still read the removed copy.
+            monkeypatch.setattr(storage, "delete_objects", later)
+            assert (await _restore(admin, aid)).status_code == 200
+            monkeypatch.setattr(storage, "delete_objects", delete)
+            jobs.clear()
+            assert (await admin.post(url)).status_code == 200
+            if second_worker:
+                assert await _run(jobs) == ["outline"]
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(db, step, interrupted)
+    await outline.outline_attachment(aid)
+    assert calls >= nth
+    await delete(removed)
+    await _run(jobs)
+
+    live = await _key(aid)
+    async with session_factory() as session:
+        copies = (
+            await session.scalars(
+                select(AttachmentDerivation).where(
+                    AttachmentDerivation.attachment_id == aid
+                )
+            )
+        ).all()
+    assert [(c.kind, c.parent_storage_key) for c in copies] == [("outline", live)]
+    assert await _keys() == {live, copies[0].storage_key}
+    assert await _served(admin, aid) == await _get(copies[0].storage_key)
+    assert await _statuses(aid) == ("cancelled", "done")
+    shown = (await _row(aid)).outline_json
+    assert shown
+    assert all("uploaded" in entry["title"] for entry in shown)
+
+
+@pytest.mark.parametrize("kind", ["ocr", "ocr_gpu"])
+async def test_ocr_never_starts_from_a_copy_a_restore_deletes(
+    admin: AsyncClient, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    aid = await _upload(admin)
+    for made in ("ocr", "outline"):
+        await _add_copy(aid, made, RECOGNISED)
+    read: list[bytes] = []
+
+    async def recognise(_aid: uuid.UUID, body: bytes) -> bytes:
+        read.append(body)
+        return RECOGNISED
+
+    monkeypatch.setattr(ocr, "_run_ocrmypdf_async", recognise)
+    monkeypatch.setattr(olmocr, "_run_olmocr_async", recognise)
+    await RUN[kind](aid)
+    assert read == [SCAN]
+
+
 @pytest.mark.parametrize("worker", [ocr, olmocr, outline])
 async def test_a_run_given_up_after_a_restore_stays_cancelled(
     admin: AsyncClient, worker: Any

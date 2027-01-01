@@ -108,7 +108,7 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 
-# -- Background extraction worker (PDF body text → tsvector).
+# -- Background extraction worker (PDF body text → searchable pages).
 # Subscribes to a NATS JetStream subject and updates attachment rows
 # in-place. Disable to skip running the worker (e.g. when nats.url is
 # not yet provisioned); the API still works and rows stay `pending`,
