@@ -1,6 +1,93 @@
 # CHANGELOG
 
 
+## v0.21.0 (2026-12-31)
+
+### Bug Fixes
+
+- Cover converted files in the processing overviews, and find items by tag in the token search
+  ([#57](https://github.com/Krande/shelf/pull/57),
+  [`7ecabc5`](https://github.com/Krande/shelf/commit/7ecabc522c0c71c40afa7ef3abc2d5002acd156b))
+
+- Keep both edits when two people save the same item or note
+  ([#51](https://github.com/Krande/shelf/pull/51),
+  [`99cbd81`](https://github.com/Krande/shelf/commit/99cbd8184a6baed0c73d48e0696a2f33dd419766))
+
+- Keep pinned standards, same-named files and left-out files from disappearing
+  ([#41](https://github.com/Krande/shelf/pull/41),
+  [`41048ec`](https://github.com/Krande/shelf/commit/41048ec86bffee466f0921322010d74a42af97d5))
+
+- **api**: Keep a limited API token inside its limits on every route
+  ([#42](https://github.com/Krande/shelf/pull/42),
+  [`ef99b5c`](https://github.com/Krande/shelf/commit/ef99b5c62bf48cd5fc80cb8883b5fb0e8e4e129f))
+
+- **api**: Keep simultaneous folder moves from creating a loop
+  ([#49](https://github.com/Krande/shelf/pull/49),
+  [`be9c894`](https://github.com/Krande/shelf/commit/be9c894893a15261a9dbe4e34881e9949fa2ceb8))
+
+- **auth**: Require a verified email to link OIDC identities or bootstrap admin
+  ([#37](https://github.com/Krande/shelf/pull/37),
+  [`df292a0`](https://github.com/Krande/shelf/commit/df292a0159215bc5b3e794142906f3f712ecc84b))
+
+- **deps**: Update vulnerable Python packages, and fix GPU OCR loading and its text layer
+  ([#46](https://github.com/Krande/shelf/pull/46),
+  [`e1ff0cf`](https://github.com/Krande/shelf/commit/e1ff0cf15c8ae0619ffb16812184c5df1f5159a3))
+
+- **library**: Add a document to a collection without touching its others
+  ([#43](https://github.com/Krande/shelf/pull/43),
+  [`96651b0`](https://github.com/Krande/shelf/commit/96651b0c3e8ff8711e61267ecbd9d7b5e3c4df15))
+
+- **ocr**: Fail a GPU OCR run in which no page succeeded
+  ([#44](https://github.com/Krande/shelf/pull/44),
+  [`8729921`](https://github.com/Krande/shelf/commit/8729921bf0a3c7cc1cdaec809992c86214fc5bfe))
+
+- **reader**: Put find marks and text on their words on rotated pages
+  ([#50](https://github.com/Krande/shelf/pull/50),
+  [`e5aff16`](https://github.com/Krande/shelf/commit/e5aff1680a5c542f61eaf66248ffd6852996fafd))
+
+- **reader**: Put link boxes on their links on rotated and cropped pages
+  ([#52](https://github.com/Krande/shelf/pull/52),
+  [`5f1f59f`](https://github.com/Krande/shelf/commit/5f1f59f48fa9d32dd6395939fdbe9dc78c9fd5da))
+
+- **security**: Refuse a built-in, empty or blank session secret on public addresses
+  ([#53](https://github.com/Krande/shelf/pull/53),
+  [`79f00f1`](https://github.com/Krande/shelf/commit/79f00f1c34bce6f8f64f1ab19ba7f1c0bd4859b5))
+
+- **uploads**: Keep finished uploads, and copy renderings with an item
+  ([#40](https://github.com/Krande/shelf/pull/40),
+  [`005ca1f`](https://github.com/Krande/shelf/commit/005ca1f294fda5c4de3b6b49547d349f8ce65c4e))
+
+- **web**: Keep typed values, tags and note drafts, and sanitise note HTML
+  ([#39](https://github.com/Krande/shelf/pull/39),
+  [`475d32e`](https://github.com/Krande/shelf/commit/475d32ef6fbf26dfb5522cfda82e4558f12ceaf6))
+
+- **web**: Update packages with known vulnerabilities, with pdf.js 6
+  ([#47](https://github.com/Krande/shelf/pull/47),
+  [`f7be8b9`](https://github.com/Krande/shelf/commit/f7be8b916a02834b49be46bbe4aa0c22a24cbf1f))
+
+- **worker**: Retry killed OCR runs, and recover when the queue loses its data
+  ([#55](https://github.com/Krande/shelf/pull/55),
+  [`1685abe`](https://github.com/Krande/shelf/commit/1685abe81e28cd79abe11e266e732773f2213c47))
+
+### Chores
+
+- Pin Playwright to 1.66.1 ([#38](https://github.com/Krande/shelf/pull/38),
+  [`973d3f3`](https://github.com/Krande/shelf/commit/973d3f395ee1cf27df8f951734380231babb5444))
+
+- **ci**: Pin actions to commit hashes ([#48](https://github.com/Krande/shelf/pull/48),
+  [`1604b60`](https://github.com/Krande/shelf/commit/1604b60faa82cac15b1321955fa4f90c3bc8d18f))
+
+### Features
+
+- Add a command that reports stored files no database row names
+  ([#56](https://github.com/Krande/shelf/pull/56),
+  [`40a3d19`](https://github.com/Krande/shelf/commit/40a3d19d31e8125186ca73963c15bbfea229858c))
+
+- **library**: Upload files by dropping them on a collection
+  ([#58](https://github.com/Krande/shelf/pull/58),
+  [`5488bc9`](https://github.com/Krande/shelf/commit/5488bc91addc413182b17edfcd79d46405a0b8c6))
+
+
 ## v0.20.1 (2026-12-21)
 
 ### Bug Fixes

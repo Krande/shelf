@@ -404,8 +404,9 @@ async def export_space(
 
 def _is_document(att: Attachment) -> bool:
     """An attachment the PDF archive carries: a PDF by declared type or
-    filename extension (the name covers rows imported with a generic
-    ``application/octet-stream``), or an upload shelf renders to one.
+    filename extension, or an upload shelf renders to one. Looser than
+    ``conversion.is_pdf``: a ``.pdf`` name is enough whatever the type
+    says, so a mislabelled file is not left out of the archive.
     The latter go in as uploaded -- the ``.docx``, not its rendering --
     since the importing instance converts it again itself."""
     return (
