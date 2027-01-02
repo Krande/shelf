@@ -12,6 +12,7 @@ no-headings short-circuit.
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 from typing import Any
 
 import obstore
@@ -96,9 +97,11 @@ async def test_outline_writes_derivation_and_persists_json(
         },
         {"title": "Chapter 2", "page": 10, "items": []},
     ]
-    monkeypatch.setattr(
-        outline_mod, "_build_outline", lambda _body: (new_bytes, fake_outline)
-    )
+    def fake_build(_source: Path, target: Path) -> tuple[bool, list[dict[str, Any]]]:
+        target.write_bytes(new_bytes)
+        return True, fake_outline
+
+    monkeypatch.setattr(outline_mod, "_build_outline", fake_build)
 
     await outline_mod.outline_attachment(att["id"])
 
@@ -177,9 +180,10 @@ async def test_outline_uses_latest_ocr_derivation_as_parent(
 
     seen: list[bytes] = []
 
-    def fake_build(body: bytes) -> tuple[bytes, list[dict[str, Any]]]:
-        seen.append(body)
-        return b"outlined", [{"title": "X", "page": 1, "items": []}]
+    def fake_build(source: Path, target: Path) -> tuple[bool, list[dict[str, Any]]]:
+        seen.append(source.read_bytes())
+        target.write_bytes(b"outlined")
+        return True, [{"title": "X", "page": 1, "items": []}]
 
     monkeypatch.setattr(outline_mod, "_build_outline", fake_build)
 
@@ -223,7 +227,7 @@ async def test_outline_no_headings_marks_done_without_derivation(
     aid = uuid.UUID(att["id"])
 
     monkeypatch.setattr(
-        outline_mod, "_build_outline", lambda _body: (None, [])
+        outline_mod, "_build_outline", lambda *_: (False, [])
     )
 
     await outline_mod.outline_attachment(att["id"])

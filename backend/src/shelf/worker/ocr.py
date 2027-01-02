@@ -29,16 +29,15 @@ import os
 import re
 import shutil
 import signal
-import tempfile
 import time
 import uuid
 from datetime import UTC, datetime
-
-import obstore
+from pathlib import Path
 
 from .. import config
 from ..services import queue, storage
 from ._db_client import get_db, pdf_base_key
+from ._files import fetch_file, put_file, scratch_dir
 from .outline import queue_outline_after_ocr
 
 log = logging.getLogger("shelf.worker.ocr")
@@ -153,70 +152,68 @@ async def ocr_attachment(attachment_id: str | uuid.UUID) -> None:
     # re-running is for producing a fresh comparison candidate, not
     # chaining OCRs.
 
-    body = await _fetch_body(parent_key)
+    with scratch_dir() as tmp:
+        source, target = tmp / "input.pdf", tmp / "output.pdf"
+        await fetch_file(parent_key, source)
+        # Run ocrmypdf as a child process so a cancel can SIGTERM it
+        # mid-flight. _run_ocrmypdf_async tracks the Process handle in
+        # _RUNNING_PROCS and runs a sibling poll task that watches the
+        # DB for ocr_status='cancelled' — when seen, it terminates the
+        # subprocess, and returns False: there is no result to store.
+        if not await _run_ocrmypdf_async(aid, source, target):
+            log.info("ocr cancelled mid-run for %s; result discarded", aid)
+            return
 
-    # Run ocrmypdf as a child process so a cancel can SIGTERM it
-    # mid-flight. _run_ocrmypdf_async tracks the Process handle in
-    # _RUNNING_PROCS and runs a sibling poll task that watches the
-    # DB for ocr_status='cancelled' — when seen, it terminates the
-    # subprocess. Returns None if the run was cancelled (no bytes
-    # to write), otherwise the OCR'd body.
-    new_body = await _run_ocrmypdf_async(aid, body)
-    if new_body is None:
-        log.info("ocr cancelled mid-run for %s; result discarded", aid)
-        return
+        # Belt-and-braces re-check: even if the subprocess wasn't
+        # cancelled (it might have finished before the poll task fired),
+        # honour a cancel that arrived in the window between the
+        # subprocess returning and us writing storage.
+        check = await db.get_processing(aid)
+        if check and check.ocr_status != "running":
+            log.info(
+                "ocr result discarded for %s (status=%s); cancelled late",
+                aid,
+                check.ocr_status,
+            )
+            return
 
-    # Belt-and-braces re-check: even if the subprocess wasn't
-    # cancelled (it might have finished before the poll task fired),
-    # honour a cancel that arrived in the window between the
-    # subprocess returning and us writing storage.
-    check = await db.get_processing(aid)
-    if check and check.ocr_status != "running":
-        log.info(
-            "ocr result discarded for %s (status=%s); cancelled late",
+        new_key = storage.derived_key(att.storage_key, "ocr")
+        await put_file(new_key, target)
+        stored = await db.insert_derivation(
             aid,
-            check.ocr_status,
+            kind="ocr",
+            storage_key=new_key,
+            parent_storage_key=parent_key,
+            engine=_engine_label(),
         )
-        return
+        if stored is None:
+            log.info("ocr result discarded for %s; cancelled while storing", aid)
+            return
 
-    new_key = storage.derived_key(att.storage_key, "ocr")
-    await _put_body(new_key, new_body)
-    stored = await db.insert_derivation(
-        aid,
-        kind="ocr",
-        storage_key=new_key,
-        parent_storage_key=parent_key,
-        engine=_engine_label(),
-    )
-    if stored is None:
-        await storage.delete_objects([new_key])
-        log.info("ocr result discarded for %s; cancelled while storing", aid)
-        return
+        now = datetime.now(UTC)
+        # Clear progress columns on terminal state so the SPA doesn't
+        # keep showing the last-seen page count after the run finishes.
+        await db.upsert_processing(
+            aid,
+            {
+                "ocr_status": "done",
+                "ocr_engine": _engine_label(),
+                "ocr_completed_at": now,
+            },
+            clear=["progress_done", "progress_total"],
+        )
 
-    now = datetime.now(UTC)
-    # Clear progress columns on terminal state so the SPA doesn't
-    # keep showing the last-seen page count after the run finishes.
-    await db.upsert_processing(
-        aid,
-        {
-            "ocr_status": "done",
-            "ocr_engine": _engine_label(),
-            "ocr_completed_at": now,
-        },
-        clear=["progress_done", "progress_total"],
-    )
-
-    # Chain into outline (when one is wanted) + extract. Outline runs as
-    # its own job so an outline glitch can't discard the OCR work.
-    # Extract refreshes text_content + per-page rows against the new
-    # OCR'd PDF.
-    outlined = await queue_outline_after_ocr(aid, body)
-    await queue.publish_extract(aid)
-    log.info(
-        "ocr complete for %s; %sre-extract enqueued",
-        aid,
-        "outline + " if outlined else "",
-    )
+        # Chain into outline (when one is wanted) + extract. Outline runs as
+        # its own job so an outline glitch can't discard the OCR work.
+        # Extract refreshes text_content + per-page rows against the new
+        # OCR'd PDF.
+        outlined = await queue_outline_after_ocr(aid, source)
+        await queue.publish_extract(aid)
+        log.info(
+            "ocr complete for %s; %sre-extract enqueued",
+            aid,
+            "outline + " if outlined else "",
+        )
 
 
 async def mark_failed_terminal(attachment_id: str | uuid.UUID) -> None:
@@ -238,11 +235,11 @@ async def mark_failed_terminal(attachment_id: str | uuid.UUID) -> None:
 
 
 async def _run_ocrmypdf_async(
-    aid: uuid.UUID, body: bytes
-) -> bytes | None:
+    aid: uuid.UUID, source: Path, target: Path
+) -> bool:
     """Run the ocrmypdf CLI as a child process so we can SIGTERM it
-    on cancel. Returns the OCR'd PDF bytes, or None if the run was
-    cancelled mid-flight (caller discards and bails).
+    on cancel. Writes the OCR'd PDF to ``target``; returns False if the
+    run was cancelled mid-flight (caller discards and bails).
 
     Why a subprocess and not the in-process Python API: the Python
     API runs synchronously inside our event loop's thread pool and
@@ -250,14 +247,6 @@ async def _run_ocrmypdf_async(
     be killed by PID. ocrmypdf's CLI surfaces every option we need;
     we lose no functionality.
     """
-    with (
-        tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as inp,
-        tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as out,
-    ):
-        inp_path = inp.name
-        out_path = out.name
-        inp.write(body)
-
     cmd = [
         OCRMYPDF_BIN,
         "--redo-ocr",
@@ -269,73 +258,58 @@ async def _run_ocrmypdf_async(
         str(OCR_TIMEOUT_SECONDS),
         "--jobs",
         str(OCR_JOBS),
-        inp_path,
-        out_path,
+        str(source),
+        str(target),
     ]
 
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+        env=_child_env(source),
+    )
+    _RUNNING_PROCS[aid] = proc
+    cancelled = asyncio.Event()
+    cancel_task = asyncio.create_task(_cancel_poll(aid, cancelled))
+    progress_task = asyncio.create_task(
+        _read_stderr_with_progress(aid, proc)
+    )
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _RUNNING_PROCS[aid] = proc
-        cancelled = asyncio.Event()
-        cancel_task = asyncio.create_task(_cancel_poll(aid, cancelled))
-        progress_task = asyncio.create_task(
-            _read_stderr_with_progress(aid, proc)
-        )
-        try:
-            rc = await proc.wait()
-        finally:
-            cancel_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await cancel_task
-            # Don't cancel the progress reader — let it drain whatever
-            # stderr the subprocess flushed before exiting so we still
-            # have an error tail on non-zero exit.
-            stderr_tail = ""
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                stderr_tail = await progress_task
-            _RUNNING_PROCS.pop(aid, None)
-
-        # Only the poller's own signal means "cancelled, no result".
-        # The exit code can't tell: a kill from outside (SIGKILL when
-        # memory runs out) is negative too, and is a failure to retry.
-        if cancelled.is_set():
-            return None
-        if rc < 0:
-            raise RuntimeError(
-                f"ocrmypdf killed by signal {-rc} ({signal.strsignal(-rc)}): "
-                f"{stderr_tail.strip()[:2000]}"
-            )
-        if rc != 0:
-            # ocrmypdf maps these to specific exit codes:
-            #   2  bad input file (encrypted, malformed …)
-            #   6  digital signature would be invalidated
-            # Both are "permanent for this input" — surface as
-            # RuntimeError so the worker's terminal-fail branch
-            # short-circuits the redelivery loop.
-            raise RuntimeError(
-                f"ocrmypdf exit={rc}: {stderr_tail.strip()[:2000]}"
-            )
-
-        # Reading via to_thread keeps the blocking open() off the
-        # event loop. The output PDF can be hundreds of MB after
-        # OCR; sync reads here would stall fetches on the other
-        # consumer.
-        return await asyncio.to_thread(_read_file_sync, out_path)
+        rc = await proc.wait()
     finally:
-        for p in (inp_path, out_path):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
+        cancel_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await cancel_task
+        # Don't cancel the progress reader — let it drain whatever
+        # stderr the subprocess flushed before exiting so we still
+        # have an error tail on non-zero exit.
+        stderr_tail = ""
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            stderr_tail = await progress_task
+        _RUNNING_PROCS.pop(aid, None)
 
+    # Only the poller's own signal means "cancelled, no result".
+    # The exit code can't tell: a kill from outside (SIGKILL when
+    # memory runs out) is negative too, and is a failure to retry.
+    if cancelled.is_set():
+        return False
+    if rc < 0:
+        raise RuntimeError(
+            f"ocrmypdf killed by signal {-rc} ({signal.strsignal(-rc)}): "
+            f"{stderr_tail.strip()[:2000]}"
+        )
+    if rc != 0:
+        # ocrmypdf maps these to specific exit codes:
+        #   2  bad input file (encrypted, malformed …)
+        #   6  digital signature would be invalidated
+        # Both are "permanent for this input" — surface as
+        # RuntimeError so the worker's terminal-fail branch
+        # short-circuits the redelivery loop.
+        raise RuntimeError(
+            f"ocrmypdf exit={rc}: {stderr_tail.strip()[:2000]}"
+        )
 
-def _read_file_sync(path: str) -> bytes:
-    with open(path, "rb") as f:
-        return f.read()
+    return True
 
 
 async def _read_stderr_with_progress(
@@ -454,11 +428,7 @@ async def _cancel_poll(aid: uuid.UUID, cancelled: asyncio.Event) -> None:
             log.exception("cancel-poll iteration failed for %s", aid)
 
 
-async def _fetch_body(storage_key: str) -> bytes:
-    res = await obstore.get_async(storage.get_store(), storage_key)
-    buf = await res.bytes_async()
-    return bytes(buf)
-
-
-async def _put_body(storage_key: str, body: bytes) -> None:
-    await obstore.put_async(storage.get_store(), storage_key, body)
+def _child_env(source: Path) -> dict[str, str]:
+    """The child's own temporary files go beside its input, and so go with
+    it, however it ends."""
+    return {**os.environ, "TMPDIR": str(source.parent)}

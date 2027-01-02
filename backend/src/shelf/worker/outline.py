@@ -32,20 +32,19 @@ makes the new row the default view automatically.
 from __future__ import annotations
 
 import asyncio
-import io
 import logging
 import re
 import statistics
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
-
-import obstore
 
 from .. import config
 from ..services import queue, storage
 from ..services.pdf_quality import count_pypdf_outline
 from ._db_client import WorkerDB, get_db, pdf_base_key
+from ._files import check_pdf_written, fetch_file, put_file, scratch_dir
 from ._text import storable_text
 
 log = logging.getLogger("shelf.worker.outline")
@@ -73,7 +72,7 @@ def _engine_label() -> str:
     return f"pymupdf-fontheuristic shelf/{config.settings.image_tag}"
 
 
-async def queue_outline_after_ocr(aid: uuid.UUID, source: bytes) -> bool:
+async def queue_outline_after_ocr(aid: uuid.UUID, source: Path) -> bool:
     """Queue an outline job for a finished OCR run, if one is wanted.
 
     ``source`` is the PDF the OCR started from: the upload or its
@@ -102,13 +101,15 @@ async def queue_outline_after_ocr(aid: uuid.UUID, source: bytes) -> bool:
     return True
 
 
-def _has_bookmarks(body: bytes) -> bool:
+def _has_bookmarks(path: Path) -> bool:
     """Counted like the extraction worker does; unreadable is "no"."""
     from pypdf import PdfReader
 
     try:
-        reader = PdfReader(io.BytesIO(body), strict=False)
-        return count_pypdf_outline(reader.outline) > 0
+        # An open file: given a path, pypdf reads all of it into memory.
+        with open(path, "rb") as file:
+            reader = PdfReader(file, strict=False)
+            return count_pypdf_outline(reader.outline) > 0
     except Exception:
         log.exception("outline read failed")
         return False
@@ -195,95 +196,102 @@ async def outline_attachment(attachment_id: str | uuid.UUID) -> None:
         parent_storage_key=parent_key,
     )
 
-    body = await _fetch_body(parent_key)
-    new_body, outline_json = await asyncio.to_thread(_build_outline, body)
+    with scratch_dir() as tmp:
+        source, target = tmp / "source.pdf", tmp / "outlined.pdf"
+        await fetch_file(parent_key, source)
+        written, outline_json = await asyncio.to_thread(_build_outline, source, target)
+        result = target if written else None
 
-    if await _superseded(db, aid, parent_key, base_key):
-        log.info("outline of %s is of a superseded PDF; dropped", aid)
-        return
-
-    # Cancel-after-running mirror of the OCR worker: drop the result
-    # if the user asked for cancel mid-compute. Outline runs are
-    # short, but the same shape keeps the cancel UX consistent.
-    # ``done`` without an outline of this PDF comes from a run that read
-    # an older one; this result is still wanted.
-    check = await db.get_processing(aid)
-    if (
-        check
-        and check.outline_status != "running"
-        and not (
-            check.outline_status == "done"
-            and not await _has_outline_of(db, aid, parent_key)
-        )
-    ):
-        log.info(
-            "outline result discarded for %s (status=%s); cancelled mid-run",
-            aid,
-            check.outline_status,
-        )
-        return
-
-    if new_body is None:
-        previous = await db.latest_derivation(aid, "outline")
-        if previous is not None and previous.parent_storage_key != parent_key:
-            # The reader would keep showing the previous outlined copy,
-            # made from an older PDF. Supersede it with the current one.
-            new_body = body
-
-    if new_body is None:
-        # No headings detected — don't write an empty derivation, just
-        # mark done with outline_json=[] so the SPA shows "no outline".
-        # The upstream PDF stays the current view.
         if await _superseded(db, aid, parent_key, base_key):
             log.info("outline of %s is of a superseded PDF; dropped", aid)
             return
+
+        # Cancel-after-running mirror of the OCR worker: drop the result
+        # if the user asked for cancel mid-compute. Outline runs are
+        # short, but the same shape keeps the cancel UX consistent.
+        # ``done`` without an outline of this PDF comes from a run that read
+        # an older one; this result is still wanted.
+        check = await db.get_processing(aid)
+        if (
+            check
+            and check.outline_status != "running"
+            and not (
+                check.outline_status == "done"
+                and not await _has_outline_of(db, aid, parent_key)
+            )
+        ):
+            log.info(
+                "outline result discarded for %s (status=%s); cancelled mid-run",
+                aid,
+                check.outline_status,
+            )
+            return
+
+        if result is None:
+            previous = await db.latest_derivation(aid, "outline")
+            if previous is not None and previous.parent_storage_key != parent_key:
+                # The reader would keep showing the previous outlined copy,
+                # made from an older PDF. Supersede it with the current one.
+                result = source
+
+        if result is None:
+            # No headings detected — don't write an empty derivation, just
+            # mark done with outline_json=[] so the SPA shows "no outline".
+            # The upstream PDF stays the current view.
+            if await _superseded(db, aid, parent_key, base_key):
+                log.info("outline of %s is of a superseded PDF; dropped", aid)
+                return
+            await db.upsert_processing(
+                aid,
+                {
+                    "outline_status": "done",
+                    "outline_engine": _engine_label(),
+                    "outline_completed_at": datetime.now(UTC),
+                    "outline_json": [],
+                },
+                parent_storage_key=parent_key,
+            )
+            log.info("outline complete for %s; no headings detected", aid)
+            return
+
+        new_key = storage.derived_key(att.storage_key, "outline")
+        await put_file(new_key, result)
+        # Again, as late as possible: storing a large PDF takes a while.
+        try:
+            superseded = await _superseded(db, aid, parent_key, base_key)
+        except BaseException:
+            await storage.discard_objects([new_key])  # no row names it yet
+            raise
+        if superseded:
+            log.info("outline of %s is of a superseded PDF; dropped", aid)
+            await storage.delete_objects([new_key])
+            return
+        stored = await db.insert_derivation(
+            aid,
+            kind="outline",
+            storage_key=new_key,
+            parent_storage_key=parent_key,
+            engine=_engine_label(),
+        )
+        if stored is None:
+            log.info("outline result discarded for %s; called off while storing", aid)
+            return
+        if await _superseded(db, aid, parent_key, base_key):
+            # Too late to take the row back, but the job the OCR queues makes
+            # a newer one, and a restore has deleted it. Leave the status to them.
+            log.info("outline of %s is of a superseded PDF; not done yet", aid)
+            return
+
         await db.upsert_processing(
             aid,
             {
                 "outline_status": "done",
                 "outline_engine": _engine_label(),
                 "outline_completed_at": datetime.now(UTC),
-                "outline_json": [],
+                "outline_json": outline_json,
             },
             parent_storage_key=parent_key,
         )
-        log.info("outline complete for %s; no headings detected", aid)
-        return
-
-    new_key = storage.derived_key(att.storage_key, "outline")
-    await _put_body(new_key, new_body)
-    # Again, as late as possible: storing a large PDF takes a while.
-    if await _superseded(db, aid, parent_key, base_key):
-        log.info("outline of %s is of a superseded PDF; dropped", aid)
-        await storage.delete_objects([new_key])
-        return
-    stored = await db.insert_derivation(
-        aid,
-        kind="outline",
-        storage_key=new_key,
-        parent_storage_key=parent_key,
-        engine=_engine_label(),
-    )
-    if stored is None:
-        await storage.delete_objects([new_key])
-        log.info("outline result discarded for %s; called off while storing", aid)
-        return
-    if await _superseded(db, aid, parent_key, base_key):
-        # Too late to take the row back, but the job the OCR queues makes
-        # a newer one, and a restore has deleted it. Leave the status to them.
-        log.info("outline of %s is of a superseded PDF; not done yet", aid)
-        return
-
-    await db.upsert_processing(
-        aid,
-        {
-            "outline_status": "done",
-            "outline_engine": _engine_label(),
-            "outline_completed_at": datetime.now(UTC),
-            "outline_json": outline_json,
-        },
-        parent_storage_key=parent_key,
-    )
     log.info(
         "outline complete for %s; %d top-level entries, parent=%s",
         aid,
@@ -312,21 +320,22 @@ async def mark_failed_terminal(attachment_id: str | uuid.UUID) -> None:
 
 
 def _build_outline(
-    body: bytes,
-) -> tuple[bytes | None, list[dict[str, Any]]]:
-    """Compute the outline from PDF bytes.
+    source: Path, target: Path
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Compute the outline of the PDF at ``source``.
 
-    Returns ``(new_pdf_bytes, nested_outline_json)``. The first element
-    is None when no headings were detected — the caller skips writing
-    a fresh derivation in that case to avoid an empty re-upload.
+    Returns ``(written, nested_outline_json)``: whether a copy with the
+    bookmarks is at ``target``. There is none when no headings were
+    detected — the caller skips writing a fresh derivation in that case
+    to avoid an empty re-upload.
     """
     import fitz
 
-    doc = fitz.open("pdf", body)
+    doc = fitz.open(source, filetype="pdf")
     try:
         toc = _generate_toc(doc)
         if not toc:
-            return None, []
+            return False, []
         toc = _normalize_toc_levels(toc)
         try:
             doc.set_toc(toc)
@@ -339,9 +348,10 @@ def _build_outline(
                 type(e).__name__,
                 e,
             )
-            return None, _build_nested(toc)
-        new_body = doc.tobytes(garbage=4, deflate=True)
-        return new_body, _build_nested(toc)
+            return False, _build_nested(toc)
+        doc.save(target, garbage=4, deflate=True)
+        check_pdf_written(target)
+        return True, _build_nested(toc)
     finally:
         doc.close()
 
@@ -482,16 +492,3 @@ def _build_nested(toc: list[list[Any]]) -> list[dict[str, Any]]:
         stack[-1][1].append(node)
         stack.append((lv, node["items"]))
     return root
-
-
-# ── I/O helpers ─────────────────────────────────────────────────────────────
-
-
-async def _fetch_body(storage_key: str) -> bytes:
-    res = await obstore.get_async(storage.get_store(), storage_key)
-    buf = await res.bytes_async()
-    return bytes(buf)
-
-
-async def _put_body(storage_key: str, body: bytes) -> None:
-    await obstore.put_async(storage.get_store(), storage_key, body)

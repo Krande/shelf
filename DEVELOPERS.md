@@ -575,6 +575,8 @@ API and the workers make the stream and the consumers again by themselves and
 new jobs run. The jobs that were waiting in the lost stream are not sent again:
 their rows stay `queued` (`pending` for extraction).
 
+Workers keep the PDFs they work on in temporary files, not in memory, so they need disk in proportion to the largest file, in the system's temporary directory (`TMPDIR`; in the Helm chart an `emptyDir` on `/tmp`). Measured on colour scans: reading needs the size of the PDF, outline twice that, office conversion the upload and its PDF, and Tesseract OCR about eleven times, most of it OCRmyPDF's working files (1.25 GB for a 113 MB scan of 10 pages, 5 GB for 452 MB of 40). One job of each kind can run at a time. Each job removes its files when it ends, and a starting worker removes those of one that was killed.
+
 - **CPU tier** — text extraction, PDF quality scoring, Tesseract OCR, outline generation (a PyMuPDF font heuristic). Runs anywhere.
 - **GPU tier** — olmOCR for documents the CPU tier scores as poor. Built separately from `Dockerfile.gpu` (`pixi run gpu-image-build`) because it pulls a multi-GB Torch/CUDA stack.
 

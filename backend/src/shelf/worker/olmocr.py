@@ -29,18 +29,16 @@ import os
 import re
 import signal
 import sys
-import tempfile
 import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO
 
-import obstore
-
 from .. import config
 from ..services import queue, storage
 from ._db_client import get_db, pdf_base_key
+from ._files import fetch_file, put_file, scratch_dir
 from .outline import queue_outline_after_ocr
 
 log = logging.getLogger("shelf.worker.olmocr")
@@ -117,58 +115,58 @@ async def olmocr_attachment(attachment_id: str | uuid.UUID) -> None:
     # re-running is for producing a fresh comparison candidate, not
     # chaining OCRs.
 
-    body = await _fetch_body(parent_key)
-    new_body = await _run_olmocr_async(aid, body)
-    if new_body is None:
-        log.info("ocr-gpu cancelled mid-run for %s; result discarded", aid)
-        return
+    with scratch_dir() as tmp:
+        source, target = tmp / "input.pdf", tmp / "output.pdf"
+        await fetch_file(parent_key, source)
+        if not await _run_olmocr_async(aid, source, target):
+            log.info("ocr-gpu cancelled mid-run for %s; result discarded", aid)
+            return
 
-    # Late-cancel check — see ocr.py for the same reasoning.
-    check = await db.get_processing(aid)
-    if check and check.ocr_status != "running":
-        log.info(
-            "ocr-gpu result discarded for %s (status=%s); cancelled late",
+        # Late-cancel check — see ocr.py for the same reasoning.
+        check = await db.get_processing(aid)
+        if check and check.ocr_status != "running":
+            log.info(
+                "ocr-gpu result discarded for %s (status=%s); cancelled late",
+                aid,
+                check.ocr_status,
+            )
+            return
+
+        new_key = storage.derived_key(att.storage_key, "ocr")
+        await put_file(new_key, target)
+        stored = await db.insert_derivation(
             aid,
-            check.ocr_status,
+            kind="ocr",
+            storage_key=new_key,
+            parent_storage_key=parent_key,
+            engine=_engine_label(),
         )
-        return
+        if stored is None:
+            log.info("ocr-gpu result discarded for %s; cancelled while storing", aid)
+            return
 
-    new_key = storage.derived_key(att.storage_key, "ocr")
-    await _put_body(new_key, new_body)
-    stored = await db.insert_derivation(
-        aid,
-        kind="ocr",
-        storage_key=new_key,
-        parent_storage_key=parent_key,
-        engine=_engine_label(),
-    )
-    if stored is None:
-        await storage.delete_objects([new_key])
-        log.info("ocr-gpu result discarded for %s; cancelled while storing", aid)
-        return
+        now = datetime.now(UTC)
+        await db.upsert_processing(
+            aid,
+            {
+                "ocr_status": "done",
+                "ocr_engine": _engine_label(),
+                "ocr_completed_at": now,
+            },
+            clear=["progress_done", "progress_total"],
+        )
 
-    now = datetime.now(UTC)
-    await db.upsert_processing(
-        aid,
-        {
-            "ocr_status": "done",
-            "ocr_engine": _engine_label(),
-            "ocr_completed_at": now,
-        },
-        clear=["progress_done", "progress_total"],
-    )
-
-    # Chain into outline (when one is wanted) + extract. Outline runs on
-    # the CPU pod (font heuristic, no GPU) and produces its own
-    # derivation. Extract re-reads the OCR'd text into the searchable
-    # index.
-    outlined = await queue_outline_after_ocr(aid, body)
-    await queue.publish_extract(aid)
-    log.info(
-        "ocr-gpu complete for %s; %sre-extract enqueued",
-        aid,
-        "outline + " if outlined else "",
-    )
+        # Chain into outline (when one is wanted) + extract. Outline runs on
+        # the CPU pod (font heuristic, no GPU) and produces its own
+        # derivation. Extract re-reads the OCR'd text into the searchable
+        # index.
+        outlined = await queue_outline_after_ocr(aid, source)
+        await queue.publish_extract(aid)
+        log.info(
+            "ocr-gpu complete for %s; %sre-extract enqueued",
+            aid,
+            "outline + " if outlined else "",
+        )
 
 
 async def mark_failed_terminal(attachment_id: str | uuid.UUID) -> None:
@@ -188,99 +186,85 @@ async def mark_failed_terminal(attachment_id: str | uuid.UUID) -> None:
 
 
 async def _run_olmocr_async(
-    aid: uuid.UUID, body: bytes
-) -> bytes | None:
+    aid: uuid.UUID, source: Path, target: Path
+) -> bool:
     """Spawn ``python -m shelf.worker.olmocr_runner`` as a child
     process so SIGTERM is a real interrupt (vs trying to cancel
     Qwen.generate from the parent's event loop, which can't work).
-    Returns the OCR'd PDF bytes or None on cancel."""
-    with (
-        tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as inp,
-        tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as out,
-    ):
-        inp_path = inp.name
-        out_path = out.name
-        inp.write(body)
-
+    Writes the OCR'd PDF to ``target``; returns False on cancel."""
     cmd = [
         sys.executable,
         "-m",
         "shelf.worker.olmocr_runner",
-        inp_path,
-        out_path,
+        str(source),
+        str(target),
     ]
 
     _RUNNER_LOG_DIR.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240
     log_path = _RUNNER_LOG_DIR / f"{aid}.log"
 
-    try:
-        # buffering=0 → every chunk hits disk so a SIGKILL leaves us
-        # with the partial log instead of an empty file. Open in
-        # append mode so retries (delivery 2/3) accumulate rather than
-        # clobber — handy when comparing successive failures. Both
-        # operations are tiny (open() of a /tmp file, mkdir of an
-        # existing dir) and only happen once per OCR job — to_thread
-        # would be more ceremony than payoff.
-        with open(log_path, "ab", buffering=0) as logf:  # noqa: ASYNC230
-            logf.write(
-                f"\n=== {datetime.now(UTC).isoformat()} aid={aid} ===\n".encode()
-            )
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _RUNNING_PROCS[aid] = proc
-            cancelled = asyncio.Event()
-            cancel_task = asyncio.create_task(_cancel_poll(aid, cancelled))
-            progress_task = asyncio.create_task(
-                _read_stderr_with_progress(aid, proc, logf)
-            )
-            failed_pages: str | None = None
-            try:
-                rc = await proc.wait()
-            finally:
-                cancel_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await cancel_task
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    failed_pages = await progress_task
-                _RUNNING_PROCS.pop(aid, None)
+    # buffering=0 → every chunk hits disk so a SIGKILL leaves us
+    # with the partial log instead of an empty file. Open in
+    # append mode so retries (delivery 2/3) accumulate rather than
+    # clobber — handy when comparing successive failures. Both
+    # operations are tiny (open() of a /tmp file, mkdir of an
+    # existing dir) and only happen once per OCR job — to_thread
+    # would be more ceremony than payoff.
+    with open(log_path, "ab", buffering=0) as logf:  # noqa: ASYNC230
+        logf.write(
+            f"\n=== {datetime.now(UTC).isoformat()} aid={aid} ===\n".encode()
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            env=_child_env(source),
+        )
+        _RUNNING_PROCS[aid] = proc
+        cancelled = asyncio.Event()
+        cancel_task = asyncio.create_task(_cancel_poll(aid, cancelled))
+        progress_task = asyncio.create_task(
+            _read_stderr_with_progress(aid, proc, logf)
+        )
+        failed_pages: str | None = None
+        try:
+            rc = await proc.wait()
+        finally:
+            cancel_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await cancel_task
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                failed_pages = await progress_task
+            _RUNNING_PROCS.pop(aid, None)
 
-        # Only the poller's own signal is a cancel; see ocr.py.
-        if cancelled.is_set():
-            log_path.unlink(missing_ok=True)
-            return None
-        if rc < 0:
-            tail = _read_log_tail(log_path)
-            raise RuntimeError(
-                f"olmocr_runner killed by signal {-rc} "
-                f"({signal.strsignal(-rc)}) (full log: {log_path}): "
-                f"...{tail}"
-            )
-        if rc != 0:
-            tail = _read_log_tail(log_path)
-            raise RuntimeError(
-                f"olmocr_runner exit={rc} (full log: {log_path}): "
-                f"...{tail}"
-            )
+    # Only the poller's own signal is a cancel; see ocr.py.
+    if cancelled.is_set():
+        log_path.unlink(missing_ok=True)
+        return False
+    if rc < 0:
+        tail = _read_log_tail(log_path)
+        raise RuntimeError(
+            f"olmocr_runner killed by signal {-rc} "
+            f"({signal.strsignal(-rc)}) (full log: {log_path}): "
+            f"...{tail}"
+        )
+    if rc != 0:
+        tail = _read_log_tail(log_path)
+        raise RuntimeError(
+            f"olmocr_runner exit={rc} (full log: {log_path}): "
+            f"...{tail}"
+        )
 
-        if failed_pages is not None:
-            log.warning(
-                "ocr-gpu result for %s is incomplete: %s (full log: %s)",
-                aid,
-                failed_pages,
-                log_path,
-            )
-        else:
-            log_path.unlink(missing_ok=True)
-        return await asyncio.to_thread(_read_file_sync, out_path)
-    finally:
-        for p in (inp_path, out_path):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
+    if failed_pages is not None:
+        log.warning(
+            "ocr-gpu result for %s is incomplete: %s (full log: %s)",
+            aid,
+            failed_pages,
+            log_path,
+        )
+    else:
+        log_path.unlink(missing_ok=True)
+    return True
 
 
 def _read_log_tail(path: Path, n: int = ERROR_TAIL_BYTES) -> str:
@@ -295,11 +279,6 @@ def _read_log_tail(path: Path, n: int = ERROR_TAIL_BYTES) -> str:
         return data.decode("utf-8", errors="replace").strip()
     except Exception:
         return "<could not read runner log>"
-
-
-def _read_file_sync(path: str) -> bytes:
-    with open(path, "rb") as f:
-        return f.read()
 
 
 async def _cancel_poll(aid: uuid.UUID, cancelled: asyncio.Event) -> None:
@@ -402,11 +381,7 @@ async def _write_progress(
         log.exception("write_progress failed for %s", aid)
 
 
-async def _fetch_body(storage_key: str) -> bytes:
-    res = await obstore.get_async(storage.get_store(), storage_key)
-    buf = await res.bytes_async()
-    return bytes(buf)
-
-
-async def _put_body(storage_key: str, body: bytes) -> None:
-    await obstore.put_async(storage.get_store(), storage_key, body)
+def _child_env(source: Path) -> dict[str, str]:
+    """The child's own temporary files go beside its input, and so go with
+    it, however it ends."""
+    return {**os.environ, "TMPDIR": str(source.parent)}

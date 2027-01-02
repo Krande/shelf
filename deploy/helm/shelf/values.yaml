@@ -121,6 +121,8 @@ worker:
   # via Tesseract is the heavier of the two (one 1-2 GB working set
   # per page in flight); the limits here cover a reasonable book-
   # length scan without thrashing. Bump if you ingest huge scans.
+  # Jobs keep their PDFs in /tmp, an emptyDir on the node's disk: OCR
+  # takes about eleven times the size of a scan there.
   resources:
     requests:
       cpu: 100m

@@ -1071,7 +1071,9 @@ async def delete_item(
     if permanent:
         # Attachment, derivation and processing rows cascade with the item,
         # but their objects don't: collect the keys now, delete them once
-        # the commit has gone through.
+        # the commit has gone through. The item is locked so that no
+        # attachment can be added to it after they are listed.
+        await db.execute(select(Item.id).where(Item.id == item.id).with_for_update())
         attachment_ids = (
             await db.execute(
                 select(Attachment.id).where(Attachment.item_id == item.id)
