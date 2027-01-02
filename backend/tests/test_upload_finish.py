@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import obstore
 import pytest
 from httpx import AsyncClient
 from obstore.exceptions import GenericError, NotFoundError
@@ -53,6 +54,11 @@ def extracts(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, bool]]:
 async def _row(aid: str) -> Attachment | None:
     async with session_factory() as db:
         return await db.get(Attachment, uuid.UUID(aid))
+
+
+async def _stored() -> list[str]:
+    listed = await obstore.list(storage.get_store()).collect_async()
+    return [meta["path"] for meta in listed]
 
 
 async def _uploads_logged(aid: str) -> list[AuditEvent]:
@@ -232,6 +238,14 @@ async def test_stored_size_tells_missing_from_no_answer(
         await storage.stored_size("k")
 
 
+async def test_a_web_upload_stores_one_object(client: AsyncClient) -> None:
+    await login(client, "a@example.com")
+    aid = await _register(client)
+    key = await store_upload(aid, BODY)
+    assert (await client.post(f"/api/attachments/{aid}/complete")).status_code == 200
+    assert await _stored() == [key]
+
+
 # ── clean-up ─────────────────────────────────────────────────────────────
 
 
@@ -248,11 +262,9 @@ async def test_sweep_finishes_an_upload_whose_object_is_there(
     # Whole, although the registered size was another.
     assert row.size_bytes == len(BODY)
     assert row.extraction_status == "pending"
-    assert await storage.object_exists(key)
-    assert await storage.object_exists(storage.original_key(key))
+    assert await _stored() == [key]
     async with session_factory() as db:
-        proc = await db.get(AttachmentProcessing, row.id)
-        assert proc is not None and proc.original_preserved_at is not None
+        assert await db.get(AttachmentProcessing, row.id) is None
     assert len(await _uploads_logged(aid)) == 1
     assert extracts == [(aid, True)]
     assert (await client.post(SWEEP)).json() == {"deleted": 0, "finished": 0}
@@ -274,7 +286,7 @@ async def test_sweep_deletes_only_rows_whose_object_is_missing(
         row = await _row(aid)
         assert row is not None and row.uploaded_at is None
     monkeypatch.undo()
-    assert await storage.object_exists(key)
+    assert await _stored() == [key]
 
 
 @pytest.mark.parametrize("stored", [True, False])
@@ -308,7 +320,7 @@ async def test_sweep_leaves_a_row_that_changed_since_the_query(
     assert r.json() == {"deleted": 0, "finished": 0}
     done = change == "completed"
     assert (await _row(aid) is not None) is done
-    assert await storage.object_exists(key) is done
+    assert (key in await _stored()) is done
     assert len(await _uploads_logged(aid)) == int(done)
     assert len(extracts) == int(done)
 

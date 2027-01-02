@@ -14,13 +14,14 @@ Auth model: same as ``extraction.py`` — every read/write is scoped
 to spaces the caller owns.
 """
 
+import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import case, func, select
+from sqlalchemy import case, delete, func, null, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,9 +29,20 @@ from ..auth.deps import get_current_user
 from ..auth.roles import require_admin
 from ..auth.spaces import SPACE_ROLE_EDITOR, readable_space_ids, require_space_role
 from ..db import get_session
-from ..models import Attachment, AttachmentProcessing, Item, Space, User
+from ..models import (
+    Attachment,
+    AttachmentDerivation,
+    AttachmentProcessing,
+    ExtractionStatus,
+    Item,
+    Space,
+    User,
+)
 from ..services import conversion, queue, storage
 from ..services.audit import AuditAction, record
+from .attachments import REMOVABLE_KINDS
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(tags=["processing"])
 
@@ -514,68 +526,93 @@ async def restore_original(
     _admin: Annotated[User, Depends(require_admin)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> RestoreOriginalResult:
-    """Copy ``<storage_key>.original`` back over the live blob.
+    """Go back to the file as uploaded, for everyone who can read it.
 
-    This is the escape hatch for "OCR or another worker rewrote the
-    PDF and made it worse." The original is preserved exactly once,
-    so a restore is always to the as-uploaded state — not to the
-    most-recent-pre-mutation state.
+    Deletes every OCR and outline copy, rows and objects. A converted
+    upload keeps its rendering, which is its only PDF, and highlights and
+    notes aren't touched. Where an older version rewrote the upload in
+    place, the bytes it preserved are copied back over it first; that
+    copy stays.
 
-    After the restore we reset ocr_status / outline_status to
-    ``untouched`` and republish an extract job so search + per-page
-    rows reconverge on the original bytes. The original sibling
-    object is *not* deleted — a user might want to redo the same
-    restore again after another bad worker pass.
+    Both statuses become ``cancelled``: a run under way drops its result,
+    and the extraction sent from here, which reads the upload's own text
+    again, starts neither job. Asking for one by hand still does.
+
+    404 when there is nothing to undo, 502 or 503 when storage fails. The
+    copies and the statuses are then as they were.
     """
     att = await _resolve_pdf(db, user, attachment_id)
     try:
-        ok = await storage.restore_from_original(att.storage_key)
-    except Exception as e:
+        copied_back = await storage.restore_from_original(att.storage_key)
+    except storage.StorageUnavailableError as e:
+        log.warning("restore: no answer about the original of %s: %s", att.id, e)
         raise HTTPException(
-            status.HTTP_500_INTERNAL_SERVER_ERROR,
-            f"restore failed: {e}",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Object storage can't be reached; try again later",
         ) from e
-    if not ok:
+    except Exception as e:
+        log.warning("restore: copying the original of %s failed: %s", att.id, e)
         raise HTTPException(
-            status.HTTP_404_NOT_FOUND,
-            "No preserved original for this attachment",
-        )
+            status.HTTP_502_BAD_GATEWAY,
+            "Could not copy the original in the object store",
+        ) from e
 
+    # Pending until the text has been read again. The attachment comes before
+    # its processing row, as in extraction, which writes back the statuses it
+    # read: a restore waits here until one that is about to has committed.
+    found = await db.scalar(
+        update(Attachment)
+        .where(Attachment.id == att.id)
+        .values(extraction_status=ExtractionStatus.pending.value)
+        .returning(Attachment.id)
+    )
+    if found is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Attachment not found")
+    # The statuses before the copies: this locks the processing row, so a
+    # worker has either added its copy by now, and it is deleted below, or
+    # finds its job cancelled.
     now = datetime.now(UTC)
+    reset: dict[str, Any] = {
+        "ocr_status": "cancelled",
+        "ocr_engine": None,
+        "ocr_completed_at": None,
+        "outline_status": "cancelled",
+        "outline_engine": None,
+        "outline_completed_at": None,
+        "outline_json": null(),
+        "progress_done": None,
+        "progress_total": None,
+        "updated_at": now,
+    }
     await db.execute(
         pg_insert(AttachmentProcessing)
-        .values(
-            attachment_id=att.id,
-            ocr_status="untouched",
-            outline_status="untouched",
-            ocr_completed_at=None,
-            outline_completed_at=None,
-            created_at=now,
-            updated_at=now,
-        )
+        .values(attachment_id=att.id, created_at=now, **reset)
         .on_conflict_do_update(
-            index_elements=[AttachmentProcessing.attachment_id],
-            set_={
-                "ocr_status": "untouched",
-                "outline_status": "untouched",
-                "ocr_completed_at": None,
-                "outline_completed_at": None,
-                "ocr_engine": None,
-                "outline_engine": None,
-                "outline_json": None,
-                "updated_at": now,
-            },
+            index_elements=[AttachmentProcessing.attachment_id], set_=reset
         )
     )
+    removed = (
+        await db.execute(
+            delete(AttachmentDerivation)
+            .where(
+                AttachmentDerivation.attachment_id == att.id,
+                AttachmentDerivation.kind.in_(REMOVABLE_KINDS),
+            )
+            .returning(AttachmentDerivation.storage_key)
+        )
+    ).scalars().all()
+    if not copied_back and not removed:
+        await db.rollback()
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, "Already shown as uploaded; nothing to restore"
+        )
     await _audit(db, user, AuditAction.processing_restore, att)
     await db.commit()
 
-    # Re-run extraction so text_content / per-page rows reflect the
-    # restored bytes. We don't auto-trigger OCR here — if the doc
-    # genuinely needs it the heuristic will fire again on extract;
-    # if the user is restoring because OCR was wrong, they don't
-    # want a fresh OCR run yet.
+    # Sent before the objects are deleted, which can take long when storage
+    # is slow. The rows are gone, so extraction no longer finds the copies.
     await queue.publish_extract(att.id)
+    await storage.delete_objects(removed)
     return RestoreOriginalResult(attachment_id=att.id, restored=True)
 
 

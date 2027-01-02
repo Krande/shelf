@@ -23,17 +23,11 @@ from .helpers import store_upload
 
 @pytest.fixture(autouse=True)
 def memory_store(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """In-memory bucket. No `.original` snapshot on /complete: it would
-    create the processing row these tests seed themselves."""
     storage._store = MemoryStore()
 
     async def fake_presign(key: str, **_: object) -> str:
         return f"https://memory/{key}"
 
-    async def no_snapshot(_key: str) -> bool:
-        return False
-
-    monkeypatch.setattr(storage, "ensure_original", no_snapshot)
     monkeypatch.setattr(storage, "presign_upload", fake_presign)
     yield
     storage.reset_store()
@@ -240,103 +234,6 @@ async def test_processing_stats_counts_buckets(client: AsyncClient) -> None:
     # both rows are in "ocr_untouched" — a1 by virtue of the outer
     # join, a2 because we wrote 'untouched' explicitly.
     assert s["ocr_untouched"] == 2
-
-
-async def test_restore_original_404s_when_no_snapshot_exists(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A fresh attachment with no preserved-original sibling
-    returns 404 from the restore endpoint — the user shouldn't be
-    able to invoke a restore that has nothing to restore from."""
-    from shelf.api import processing as proc_api
-
-    async def fake_restore(_key: str) -> bool:
-        return False
-
-    monkeypatch.setattr(
-        proc_api.storage, "restore_from_original", fake_restore
-    )
-
-    slug = await _login(client)
-    att = await _make_pdf_attachment(client, slug)
-
-    r = await client.post(
-        f"/api/attachments/{att['id']}/processing/restore_original"
-    )
-    assert r.status_code == 404
-    assert "No preserved original" in r.json()["detail"]
-
-
-async def test_restore_original_resets_processing_and_republishes(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """When a snapshot exists, restore copies it back, resets the
-    processing row's *_status fields, and republishes extract."""
-    from datetime import UTC, datetime
-
-    from shelf.api import processing as proc_api
-    from shelf.db import session_factory
-    from shelf.models import AttachmentProcessing
-
-    captured_restore: list[str] = []
-    captured_publish: list[uuid.UUID] = []
-
-    async def fake_restore(key: str) -> bool:
-        captured_restore.append(key)
-        return True
-
-    async def fake_publish_extract(aid: uuid.UUID) -> bool:
-        captured_publish.append(aid)
-        return True
-
-    monkeypatch.setattr(
-        proc_api.storage, "restore_from_original", fake_restore
-    )
-
-    slug = await _login(client)
-    att = await _make_pdf_attachment(client, slug)
-    # Patch publish_extract *after* the upload-complete flow so the
-    # snapshot publish doesn't get counted in our captured list.
-    monkeypatch.setattr(
-        proc_api.queue, "publish_extract", fake_publish_extract
-    )
-
-    # Pre-seed an OCR'd row so we can verify the reset happens.
-    async with session_factory() as db:
-        now = datetime.now(UTC)
-        db.add(
-            AttachmentProcessing(
-                attachment_id=uuid.UUID(att["id"]),
-                ocr_status="done",
-                ocr_engine="ocrmypdf/17 shelf/sha-x",
-                ocr_completed_at=now,
-                outline_status="failed",
-                original_preserved_at=now,
-            )
-        )
-        await db.commit()
-
-    r = await client.post(
-        f"/api/attachments/{att['id']}/processing/restore_original"
-    )
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["restored"] is True
-
-    # Storage was asked to restore; extract was republished.
-    assert len(captured_restore) == 1
-    assert captured_publish == [uuid.UUID(att["id"])]
-
-    async with session_factory() as db:
-        proc = await db.get(AttachmentProcessing, uuid.UUID(att["id"]))
-        assert proc is not None
-        assert proc.ocr_status == "untouched"
-        assert proc.outline_status == "untouched"
-        assert proc.ocr_engine is None
-        assert proc.ocr_completed_at is None
-        # original_preserved_at must NOT be cleared — the user might
-        # want to restore again after another bad worker pass.
-        assert proc.original_preserved_at is not None
 
 
 async def test_processing_list_filter_needs_ocr(

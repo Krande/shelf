@@ -44,8 +44,7 @@ def test_http_endpoint_opts_into_plaintext(
     """obstore's client rejects a plaintext endpoint unless allow_http is set,
     failing with "BadScheme" before the request goes out. Presigned URLs mask
     it — those are fetched by the browser or httpx — so the damage lands on
-    head/delete/copy: object_exists() reported False for objects that existed
-    and ensure_original() skipped the OCR snapshot without raising."""
+    head/delete/copy."""
     monkeypatch.setattr(settings, "s3_endpoint", endpoint)
     kwargs = _captured_store_kwargs(monkeypatch)
     assert kwargs["client_options"] == {"allow_http": expected}
