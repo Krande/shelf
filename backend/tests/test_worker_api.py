@@ -354,14 +354,8 @@ async def test_http_backend_round_trips_against_real_endpoints(
 
 @pytest.fixture(autouse=True)
 def memory_store(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Keeps attachment setup off the network: /complete HEADs the object.
-    No `.original` snapshot there: it would create the processing row."""
+    """Keeps attachment setup off the network: /complete HEADs the object."""
     storage._store = MemoryStore()
-
-    async def no_snapshot(_key: str) -> bool:
-        return False
-
-    monkeypatch.setattr(storage, "ensure_original", no_snapshot)
 
     async def fake_presign(key: str, **_: object) -> str:
         return f"https://memory/{key}"
@@ -389,7 +383,7 @@ async def _post_derivation(
         json={
             "kind": kind,
             "storage_key": storage_key,
-            "parent_storage_key": "unused",
+            "parent_storage_key": await _storage_key(token, client, att_id),
             "engine": "test/1",
         },
     )

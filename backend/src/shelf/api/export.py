@@ -707,11 +707,11 @@ async def _plan_pdf_zip(
 
     # Always the original as uploaded, never Shelf's own OCR'd or
     # outlined derivation: an archive is the documents, and the instance
-    # that imports it does its own processing. The as-uploaded bytes are
-    # snapshotted to ``<key>.original`` when an upload completes, so that
-    # copy is preferred where one was made -- older versions rewrote the
-    # live object in place. Otherwise the live object is the original;
-    # derivations have their own keys and never touch it.
+    # that imports it does its own processing. Older versions rewrote the
+    # live object in place and kept the as-uploaded bytes at
+    # ``<key>.original``, so that copy is preferred where one was made.
+    # Otherwise the live object is the original; derivations have their own
+    # keys and never touch it.
     pdfs = [a for it in ordered for a in atts_by_item.get(it.id, [])]
     preserved: set[uuid.UUID] = set()
     annotations: dict[uuid.UUID, list[ArchiveAnnotation]] = {}

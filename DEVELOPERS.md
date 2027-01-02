@@ -543,6 +543,21 @@ from the admin extraction page tries again. `pixi run backfill-extract` also
 queues every convertible upload that has never been converted — run it once
 after the first deploy with this worker, since earlier uploads were skipped.
 
+OCR and outline results are stored the same way, as `ocr` and `outline`
+derivations; the reader opens the newest outline, else the newest OCR copy, else
+the rendering or the upload. **Restore original** in the reader's processing menu
+(administrators only) deletes all `ocr` and `outline` derivations of a file, for
+everyone, and keeps the `convert` one. It sets both statuses to `cancelled`, so
+that the extraction it queues reads the upload's own text again without starting
+OCR or the outline, and a run still under way drops its result
+(`shelf.services.processing_state`). Asking for either by hand works as before;
+an outline run that has read a deleted OCR copy drops its result even then.
+
+Nothing writes to an upload, so there is no second copy of it. Older versions
+did rewrite PDFs in place and kept the uploaded bytes at `<storage_key>.original`
+(recorded in `attachment_processing.original_preserved_at`). Those objects stay:
+restore copies them back, and export, item copies and deletion know about them.
+
 `ocr` is skipped with a note when those binaries are missing, which is the
 normal case on Windows and macOS — pixi only installs them on linux-64. Override
 with `pixi run up --consumers extract,ocr,outline,convert`, or run without a worker at

@@ -30,13 +30,12 @@ endpoint refuses to issue these; operators provision them via
 """
 
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth.tokens import require_worker_token
@@ -47,7 +46,7 @@ from ..models import (
     AttachmentDerivation,
     AttachmentProcessing,
 )
-from ..services import issue_reporting, storage
+from ..services import issue_reporting, processing_state, storage
 from ..services.failure_report import MESSAGE_CAP, STACK_CAP, FailureReport
 from .attachments import DERIVATION_KINDS
 
@@ -149,6 +148,9 @@ class WorkerProcessingUpsert(BaseModel):
     # same as "field omitted"). E.g. ["progress_done", "progress_total"]
     # to wipe progress on a terminal state transition.
     clear: list[str] = []
+    # Not written: the PDF the run reads. The report is ignored when that
+    # is neither the upload nor one of its copies any more.
+    parent_storage_key: str | None = None
 
 
 @router.get(
@@ -201,7 +203,9 @@ async def upsert_processing(
     Only fields explicitly present in the JSON are written; any
     field listed in ``clear`` is forced to NULL even if also passed
     as a value (clear wins). The attachment must exist (FK) but the
-    processing row may not — we'll create it.
+    processing row may not — we'll create it. A cancelled job stays
+    cancelled, and a report about a PDF that is gone is ignored: the answer
+    shows the row as it is.
     """
     att = await db.get(Attachment, attachment_id)
     if att is None:
@@ -216,7 +220,7 @@ async def upsert_processing(
             f"clear contains non-writable field(s): {', '.join(bad_clear)}",
         )
 
-    payload_dict = payload.model_dump(exclude_unset=True, exclude={"clear"})
+    payload_dict = payload.model_dump(exclude_unset=True, exclude={"clear", "parent_storage_key"})
     fields = {k: v for k, v in payload_dict.items() if k in _WRITABLE_FIELDS}
     for c in payload.clear:
         fields[c] = None
@@ -231,26 +235,16 @@ async def upsert_processing(
             )
         return existing
 
-    now = datetime.now(UTC)  # row-level created_at/updated_at
-    values = {
-        "attachment_id": attachment_id,
-        "created_at": now,
-        "updated_at": now,
-        **fields,
-    }
-    update = {**fields, "updated_at": now}
-    await db.execute(
-        pg_insert(AttachmentProcessing)
-        .values(**values)
-        .on_conflict_do_update(
-            index_elements=[AttachmentProcessing.attachment_id],
-            set_=update,
-        )
+    await processing_state.write_worker_fields(
+        db, attachment_id, fields, payload.parent_storage_key
     )
     await db.commit()
 
     proc = await db.get(AttachmentProcessing, attachment_id)
-    assert proc is not None
+    if proc is None:  # An ignored report, and never another one.
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, "Processing row not found"
+        )
     return proc
 
 
@@ -329,13 +323,22 @@ async def create_derivation(
 ) -> AttachmentDerivation:
     """Insert a derivation row pointing at a freshly-written derived
     PDF. The blob itself is uploaded by the worker via S3 directly;
-    this endpoint only persists the lineage record."""
+    this endpoint only persists the lineage record. 409 when the job was
+    cancelled or the PDF it was made from deleted meanwhile; the worker
+    then deletes the blob."""
     att = await db.get(Attachment, attachment_id)
     if att is None:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "Attachment not found"
         )
     _check_derivation(att, payload)
+    if not await processing_state.may_store_copy(
+        db, attachment_id, payload.kind, payload.parent_storage_key
+    ):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"The {payload.kind} job was cancelled, or its input is gone",
+        )
     row = AttachmentDerivation(
         attachment_id=attachment_id,
         kind=payload.kind,

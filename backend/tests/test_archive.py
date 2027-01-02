@@ -271,12 +271,6 @@ async def test_archives_hold_the_original_never_a_derivation(
     """The PDF in an archive is the one that was uploaded: not Shelf's
     OCR'd or outlined version, and, where the live object was rewritten
     in place by an older version, the preserved .original copy."""
-
-    async def no_snapshot(_key: str) -> bool:
-        return False
-
-    monkeypatch.setattr(storage, "ensure_original", no_snapshot)
-
     await _admin(client, monkeypatch)
     slug = await _space(client, "src")
     item = await _item(client, slug, {"title": "Scanned"})

@@ -64,11 +64,11 @@ class Attachment(UUIDPK, Timestamps, Base):
     )
     storage_key: Mapped[str] = mapped_column(String, nullable=False, unique=True)
     # SHA-256 of the bytes **as uploaded**, lowercase hex. Written once
-    # and never recomputed, which matters because OCR rewrites the live
-    # blob in place (`worker/ocr.py`) — after an OCR pass this hash
-    # describes `<storage_key>.original`, not what `storage_key` now
-    # holds. That is the useful invariant: it identifies the file someone
-    # put in, not whatever shelf has since done to it.
+    # and never recomputed. Older versions let OCR rewrite the live blob in
+    # place; for such a file this hash describes `<storage_key>.original`,
+    # not what `storage_key` holds. That is the useful invariant: it
+    # identifies the file someone put in, not whatever shelf has since done
+    # to it.
     #
     # Indexed but deliberately **not** unique: the same file legitimately
     # lives in two spaces, which is what copying an item does on purpose.
@@ -158,9 +158,9 @@ class AttachmentProcessing(Timestamps, Base):
         DateTime(timezone=True), nullable=True
     )
     convert_error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # Set the moment we copy the live blob to ``<storage_key>.original``
-    # — either eagerly on upload completion or lazily before the first
-    # OCR rewrite. A non-null value is the SPA's "show Restore" gate.
+    # When the upload was copied to ``<storage_key>.original``. Only older
+    # versions did that, because they rewrote the live blob in place; null
+    # for newer uploads. Export, item copies and restore rely on it.
     original_preserved_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

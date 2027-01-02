@@ -78,9 +78,7 @@ def _build_store(endpoint: str) -> ObjectStore:
         # opted into, failing with reqwest's "BadScheme" before a request is
         # sent. Presigned URLs hide this — those are handed to the browser (or
         # to httpx in read_object) and work regardless — so what breaks is
-        # exactly the server-side calls: head, delete and copy. That made
-        # object_exists() report False for objects that exist, and
-        # ensure_original() silently skip the OCR snapshot.
+        # exactly the server-side calls: head, delete and copy.
         #
         # Scoped to http:// endpoints so a misconfigured https:// deployment
         # still fails loudly rather than quietly downgrading.
@@ -183,9 +181,9 @@ async def _look_up(key: str) -> dict[str, object] | None:
 async def stored_size(key: str) -> int | None:
     """The object's size in bytes, or None when storage says it isn't there.
 
-    Unlike ``object_exists``, any other failure (store down, access
-    denied, timeout) raises ``StorageUnavailableError`` instead of
-    reading as "missing": callers delete or refuse things on that answer.
+    Any other failure (store down, access denied, timeout) raises
+    ``StorageUnavailableError`` instead of reading as "missing": callers
+    delete or refuse things on that answer.
     """
     head = await _look_up(key)
     if head is None:
@@ -385,11 +383,11 @@ def attachment_storage_key(
 
 
 # ── Original-blob preservation ───────────────────────────────────────────────
-# Each mutable attachment blob lives at ``storage_key``. The first time we're
-# about to mutate it (OCR rewrite, future re-renders) we copy the live bytes
-# to ``original_key(storage_key)`` and never touch that copy again. The SPA
-# can then issue a restore that copies the .original blob back over the live
-# one if a worker pass produced something worse than the input.
+# Older versions rewrote the blob at ``storage_key`` in place, and kept the
+# bytes as uploaded at ``original_key(storage_key)``. Nothing makes such a copy
+# any more: workers store their results under ``derived_key`` and leave the
+# upload alone. The copies that exist are still exported, copied with their
+# item, put back by a restore, and deleted with their attachment.
 
 ORIGINAL_SUFFIX = ".original"
 
@@ -486,21 +484,6 @@ async def delete_attachment_blobs(
     await delete_objects(keys)
 
 
-async def object_exists(key: str) -> bool:
-    """HEAD the key; return True iff present.
-
-    obstore raises on 404 for any backend; we don't import the
-    backend-specific exception class because it varies (S3
-    NotFoundError, GCS, Azure …) so a broad catch is the
-    pragmatic shape.
-    """
-    try:
-        await head_async(get_store(), key)
-        return True
-    except Exception:
-        return False
-
-
 async def copy_object(src_key: str, dst_key: str) -> None:
     """Server-side object copy when the backend supports it (S3
     CopyObject, GCS rewrite, Azure copy-blob). For local /
@@ -508,41 +491,15 @@ async def copy_object(src_key: str, dst_key: str) -> None:
     await copy_async(get_store(), src_key, dst_key)
 
 
-async def ensure_original(storage_key: str) -> bool:
-    """Create the ``.original`` sibling once, idempotently.
-
-    Returns True if the copy was made on this call, False otherwise
-    — including the (common) case where the sibling already exists,
-    the source object isn't there yet (upload not finalised), or
-    the backend is unreachable. We keep this best-effort because
-    the snapshot is a fallback feature; a copy failure shouldn't
-    block whatever upload / OCR flow it's running inside of.
-    """
-    dst = original_key(storage_key)
-    if await object_exists(dst):
-        return False
-    if not await object_exists(storage_key):
-        # Source missing — nothing to snapshot. Common in tests that
-        # finalise the row before putting bytes; also possible if a
-        # client crashed mid-upload. Either way: silent no-op.
-        return False
-    try:
-        await copy_object(storage_key, dst)
-    except Exception:
-        return False
-    return True
-
-
 async def restore_from_original(storage_key: str) -> bool:
     """Copy the preserved original back over the live blob.
 
-    Returns False if no original exists (caller should surface that
-    to the user — there's nothing to restore). The live blob is
-    overwritten via a fresh server-side copy, keeping the same
-    storage_key so existing presigned URLs stay valid.
+    Returns False when storage says there is no original. Raises
+    ``StorageUnavailableError`` when it can't say, and whatever the copy
+    raises; the live blob is as it was then. The original stays.
     """
     src = original_key(storage_key)
-    if not await object_exists(src):
+    if await stored_size(src) is None:
         return False
     await copy_object(src, storage_key)
     return True
@@ -566,13 +523,11 @@ __all__ = [
     "delete_objects",
     "derived_key",
     "derived_prefix",
-    "ensure_original",
     "get_store",
     "head_object",
     "list_objects",
     "list_top_level",
     "object_client",
-    "object_exists",
     "object_sha256",
     "original_key",
     "presign_download",

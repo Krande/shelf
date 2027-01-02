@@ -114,18 +114,27 @@ def _has_bookmarks(body: bytes) -> bool:
         return False
 
 
-async def _ocr_finished_since(
-    db: WorkerDB, aid: uuid.UUID, parent_key: str
+async def _current_input(db: WorkerDB, aid: uuid.UUID, base_key: str) -> str:
+    """The PDF an outline is made from: the newest OCR copy, else
+    ``base_key``, the upload or a converted upload's rendering."""
+    latest = await db.latest_derivation(aid, "ocr")
+    return base_key if latest is None else latest.storage_key
+
+
+async def _superseded(
+    db: WorkerDB, aid: uuid.UUID, parent_key: str, base_key: str
 ) -> bool:
-    """Whether there is an OCR copy newer than the PDF a run has read.
+    """Whether the PDF a run has read is no longer the one to outline:
+    there is a newer OCR copy, or the OCR copy it read was deleted by
+    restoring the upload.
 
     The status can't tell: another run may have set it to ``running``
-    again. Such a run ends without a result and leaves the status alone,
-    because the OCR queues an outline of its new copy. A new rendering of
-    a converted upload doesn't count, since nothing queues one after it.
+    again. Such a run ends without a result and leaves the status alone.
+    The OCR queues an outline of its new copy, and the restore cancels the
+    job, unless it is asked for again. A new rendering of a converted
+    upload doesn't count, since nothing queues one after it.
     """
-    latest = await db.latest_derivation(aid, "ocr")
-    return latest is not None and latest.storage_key != parent_key
+    return await _current_input(db, aid, base_key) != parent_key
 
 
 async def _has_outline_of(
@@ -165,10 +174,7 @@ async def outline_attachment(attachment_id: str | uuid.UUID) -> None:
     # text layer is freshest and whose bookmarks the user will see.
     # Fall back to the original PDF (or a converted upload's rendering)
     # when no OCR derivation exists yet.
-    parent_key = base_key
-    latest_ocr = await db.latest_derivation(aid, "ocr")
-    if latest_ocr is not None:
-        parent_key = latest_ocr.storage_key
+    parent_key = await _current_input(db, aid, base_key)
 
     if (
         existing_proc
@@ -186,13 +192,14 @@ async def outline_attachment(attachment_id: str | uuid.UUID) -> None:
     await db.upsert_processing(
         aid,
         {"outline_status": "running", "outline_engine": _engine_label()},
+        parent_storage_key=parent_key,
     )
 
     body = await _fetch_body(parent_key)
     new_body, outline_json = await asyncio.to_thread(_build_outline, body)
 
-    if await _ocr_finished_since(db, aid, parent_key):
-        log.info("outline of %s is of an older PDF; dropped", aid)
+    if await _superseded(db, aid, parent_key, base_key):
+        log.info("outline of %s is of a superseded PDF; dropped", aid)
         return
 
     # Cancel-after-running mirror of the OCR worker: drop the result
@@ -227,8 +234,8 @@ async def outline_attachment(attachment_id: str | uuid.UUID) -> None:
         # No headings detected — don't write an empty derivation, just
         # mark done with outline_json=[] so the SPA shows "no outline".
         # The upstream PDF stays the current view.
-        if await _ocr_finished_since(db, aid, parent_key):
-            log.info("outline of %s is of an older PDF; dropped", aid)
+        if await _superseded(db, aid, parent_key, base_key):
+            log.info("outline of %s is of a superseded PDF; dropped", aid)
             return
         await db.upsert_processing(
             aid,
@@ -238,6 +245,7 @@ async def outline_attachment(attachment_id: str | uuid.UUID) -> None:
                 "outline_completed_at": datetime.now(UTC),
                 "outline_json": [],
             },
+            parent_storage_key=parent_key,
         )
         log.info("outline complete for %s; no headings detected", aid)
         return
@@ -245,21 +253,25 @@ async def outline_attachment(attachment_id: str | uuid.UUID) -> None:
     new_key = storage.derived_key(att.storage_key, "outline")
     await _put_body(new_key, new_body)
     # Again, as late as possible: storing a large PDF takes a while.
-    if await _ocr_finished_since(db, aid, parent_key):
-        log.info("outline of %s is of an older PDF; dropped", aid)
+    if await _superseded(db, aid, parent_key, base_key):
+        log.info("outline of %s is of a superseded PDF; dropped", aid)
         await storage.delete_objects([new_key])
         return
-    await db.insert_derivation(
+    stored = await db.insert_derivation(
         aid,
         kind="outline",
         storage_key=new_key,
         parent_storage_key=parent_key,
         engine=_engine_label(),
     )
-    if await _ocr_finished_since(db, aid, parent_key):
+    if stored is None:
+        await storage.delete_objects([new_key])
+        log.info("outline result discarded for %s; called off while storing", aid)
+        return
+    if await _superseded(db, aid, parent_key, base_key):
         # Too late to take the row back, but the job the OCR queues makes
-        # a newer one. Leave the status to it.
-        log.info("outline of %s is of an older PDF; not done yet", aid)
+        # a newer one, and a restore has deleted it. Leave the status to them.
+        log.info("outline of %s is of a superseded PDF; not done yet", aid)
         return
 
     await db.upsert_processing(
@@ -270,6 +282,7 @@ async def outline_attachment(attachment_id: str | uuid.UUID) -> None:
             "outline_completed_at": datetime.now(UTC),
             "outline_json": outline_json,
         },
+        parent_storage_key=parent_key,
     )
     log.info(
         "outline complete for %s; %d top-level entries, parent=%s",

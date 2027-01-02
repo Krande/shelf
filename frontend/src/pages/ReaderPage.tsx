@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
@@ -21,7 +22,7 @@ import {
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { pdfjs } from "@/api/pdfWorkerSetup";
-import { errorText } from "@/api/client";
+import { ApiError, errorText } from "@/api/client";
 import { useAuth } from "@/auth/session";
 import { getDownloadUrl, getPageDims } from "@/api/attachments";
 import {
@@ -109,7 +110,7 @@ const MAX_AUTO_SCALE = 1.25;
 export default function ReaderPage() {
   const auth = useAuth();
   const params = useParams<{ attachmentId: string }>();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
   const nav = useNavigate();
 
@@ -214,6 +215,18 @@ export default function ReaderPage() {
   // out of the useEffect deps so a version switch re-fetches without
   // re-running unrelated effects.
   const version = searchParams.get("version");
+  // A linked or open ?version= can be gone: restoring the original deletes
+  // the OCR and outline copies. The current version is shown instead.
+  const dropVersion = useEffectEvent(() =>
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("version");
+        return next;
+      },
+      { replace: true },
+    ),
+  );
 
   // Load + parse the document. numPages is set *after* the height
   // pre-compute so the virtualizer never sees a count > 0 with
@@ -299,7 +312,9 @@ export default function ReaderPage() {
         setHeightsReady(true);
         setNumPages(loaded.numPages);
       } catch (e) {
-        if (!cancelled) setError((e as Error).message);
+        if (cancelled) return;
+        if (version && e instanceof ApiError && e.status === 404) dropVersion();
+        else setError((e as Error).message);
       } finally {
         if (!cancelled) setLoading(false);
       }
