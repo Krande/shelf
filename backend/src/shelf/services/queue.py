@@ -60,14 +60,18 @@ SUBJECT_CONVERT = "shelf.jobs.attachment.convert"
 
 # Bound how long one publish can stall a request on an unreachable
 # server: one TCP attempt gets CONNECT_TIMEOUT_SECONDS, nats-py's
-# retries all together CONNECT_DEADLINE_SECONDS. After a failed
-# connect, publishes return False at once for CONNECT_RETRY_AFTER_SECONDS.
+# retries all together CONNECT_DEADLINE_SECONDS. After a connect failure
+# or post-connect outage, publishes return False at once for
+# CONNECT_RETRY_AFTER_SECONDS (or until the client reconnects).
 CONNECT_TIMEOUT_SECONDS = 2.0
 CONNECT_DEADLINE_SECONDS = 3.0
 CONNECT_RETRY_AFTER_SECONDS = 5.0
 # On an open connection, everything one publish does together: sending,
 # and making a missing stream and sending again.
 PUBLISH_DEADLINE_SECONDS = 5.0
+# Cap graceful drain during shutdown so an unreachable server cannot
+# stall process exit for nats-py's 30 s default.
+DRAIN_TIMEOUT_SECONDS = 3.0
 # JetStream's error code for "a stream of this name exists, with other
 # settings". With the same settings, creating it again succeeds.
 _STREAM_NAME_IN_USE = 10058
@@ -113,6 +117,12 @@ async def _log_error(e: Exception) -> None:
     log.warning("nats: %s: %s", type(e).__name__, e)
 
 
+async def _on_reconnected() -> None:
+    global _last_connect_failure
+    _last_connect_failure = None
+    log.info("nats reconnected")
+
+
 async def _open(url: str) -> JetStreamContext:
     """Open a fresh client, replacing a closed one. Caller holds the lock."""
     global _nc, _js
@@ -121,7 +131,10 @@ async def _open(url: str) -> JetStreamContext:
     _nc = None
     _js = None
     nc = await nats.connect(
-        url, connect_timeout=CONNECT_TIMEOUT_SECONDS, error_cb=_log_error
+        url,
+        connect_timeout=CONNECT_TIMEOUT_SECONDS,
+        error_cb=_log_error,
+        reconnected_cb=_on_reconnected,
     )
     _nc = nc
     _js = nc.jetstream()
@@ -199,6 +212,28 @@ async def publish_convert(attachment_id: uuid.UUID) -> bool:
     return await _publish(SUBJECT_CONVERT, attachment_id)
 
 
+def _is_outage_error(exc: Exception) -> bool:
+    """Whether a publish failure signals a broken or stalled broker link."""
+    if _nc is None or not _nc.is_connected:
+        return True
+    if isinstance(exc, (TimeoutError, OSError)):
+        return True
+    from nats import errors as nats_errors
+
+    return isinstance(
+        exc,
+        (
+            nats_errors.TimeoutError,
+            nats_errors.ConnectionClosedError,
+            nats_errors.ConnectionReconnectingError,
+            nats_errors.ConnectionDrainingError,
+            nats_errors.NoServersError,
+            nats_errors.StaleConnectionError,
+            nats_errors.OutboundBufferLimitError,
+        ),
+    )
+
+
 async def _publish(subject: str, attachment_id: uuid.UUID) -> bool:
     """Publish one job. Never raises: False on no-op or any failure."""
     global _last_connect_failure
@@ -222,14 +257,16 @@ async def _publish(subject: str, attachment_id: uuid.UUID) -> bool:
             "queue connect failed; %s not published for %s", subject, attachment_id
         )
         return False
-    _last_connect_failure = None
     if js is None:
         return False
     try:
         async with asyncio.timeout(PUBLISH_DEADLINE_SECONDS):
             await _send(js, subject, payload)
+        _last_connect_failure = None
         return True
-    except Exception:
+    except Exception as e:
+        if _is_outage_error(e):
+            _last_connect_failure = time.monotonic()
         log.exception("publish %s failed for %s", subject, attachment_id)
         return False
 
@@ -288,13 +325,16 @@ def status() -> str:
     Never connects, so a probe stays cheap while the server is down.
     ``disabled``: no URL configured. ``idle``: nothing published yet,
     so no connection opened. ``connected``. ``unreachable``: the last
-    connect failed, or the connection is lost and reconnecting.
+    connect or publish failed from an outage, or the connection is lost
+    and reconnecting.
     """
     if not config.settings.nats_url:
         return "disabled"
+    if _last_connect_failure is not None:
+        return "unreachable"
     if _nc is not None and _nc.is_connected:
         return "connected"
-    if _nc is not None or _last_connect_failure is not None:
+    if _nc is not None:
         return "unreachable"
     return "idle"
 
@@ -307,7 +347,19 @@ async def close() -> None:
     _js = None
     _last_connect_failure = None
     if nc is not None and not nc.is_closed:
+        drained = False
         try:
-            await nc.drain()
+            await asyncio.wait_for(nc.drain(), DRAIN_TIMEOUT_SECONDS)
+            drained = True
+        except TimeoutError:
+            log.warning(
+                "nats drain timed out after %.1fs; closing client",
+                DRAIN_TIMEOUT_SECONDS,
+            )
         except Exception:
-            log.exception("nats drain failed")
+            log.exception("nats drain failed; closing client")
+        if not drained and not nc.is_closed:
+            try:
+                await asyncio.wait_for(nc.close(), 1.0)
+            except Exception:
+                log.exception("nats close failed")

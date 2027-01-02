@@ -2,8 +2,9 @@
 publishing can neither raise nor lose a job a worker sees too early."""
 
 import asyncio
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 
 import pytest
 from fastapi.testclient import TestClient
@@ -258,3 +259,142 @@ def test_readyz_reports_an_unreachable_queue_as_degraded(
     assert r.status_code == 200
     assert r.json()["status"] == "degraded"
     assert r.json()["queue"] == "unreachable"
+
+
+# ── post-connect outage backoff and bounded shutdown ─────────────────────
+
+
+class _StubClient:
+    """Minimal NATS client / JetStream stub for post-connect fault injection."""
+
+    def __init__(self) -> None:
+        self.is_closed = False
+        self.is_connected = True
+        self.publish_calls = 0
+        self.close_calls = 0
+        self.hang_publish = False
+        self.publish_error: Exception | None = None
+        self.hang_drain = False
+
+    def jetstream(self) -> "_StubClient":
+        return self
+
+    async def add_stream(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def publish(self, _subject: str, _payload: bytes) -> None:
+        self.publish_calls += 1
+        if self.hang_publish:
+            await asyncio.sleep(60)
+        if self.publish_error is not None:
+            raise self.publish_error
+
+    async def drain(self) -> None:
+        if self.hang_drain:
+            await asyncio.sleep(60)
+        self.is_closed = True
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.is_closed = True
+
+
+async def test_post_connect_publish_timeout_triggers_backoff_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import nats
+
+    stub = _StubClient()
+
+    async def fake_connect(*_args: object, **_kwargs: object) -> _StubClient:
+        return stub
+
+    monkeypatch.setattr(settings, "nats_url", "nats://127.0.0.1:4222")
+    monkeypatch.setattr(nats, "connect", fake_connect)
+    monkeypatch.setattr(queue, "PUBLISH_DEADLINE_SECONDS", 0.1)
+    monkeypatch.setattr(queue, "CONNECT_RETRY_AFTER_SECONDS", 0.3)
+
+    # Initial publish establishes the shared connection.
+    assert await queue.publish_extract(uuid.uuid4()) is True
+    assert queue.status() == "connected"
+    stub.publish_calls = 0
+
+    # Simulate a post-connect outage where JetStream publish hangs.
+    stub.hang_publish = True
+    jobs = [queue.Job("extract", uuid.uuid4()) for _ in range(10)]
+    t0 = time.monotonic()
+    sent = await queue.dispatch(jobs)
+    elapsed = time.monotonic() - t0
+
+    assert sent == 0
+    assert stub.publish_calls == 1
+    assert elapsed < 2 * queue.PUBLISH_DEADLINE_SECONDS
+    assert queue.status() == "unreachable"
+
+    # Once the server recovers and the backoff window expires, publishing works again.
+    stub.hang_publish = False
+    await asyncio.sleep(queue.CONNECT_RETRY_AFTER_SECONDS + 0.05)
+    assert await queue.publish_extract(uuid.uuid4()) is True
+    assert queue.status() == "connected"
+
+
+async def test_post_connect_disconnect_backoff_clears_on_reconnected_cb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import nats
+    from nats.errors import ConnectionReconnectingError
+
+    stub = _StubClient()
+    reconnected_cb: Callable[[], Awaitable[None]] | None = None
+
+    async def fake_connect(*_args: object, **kwargs: object) -> _StubClient:
+        nonlocal reconnected_cb
+        cb = kwargs.get("reconnected_cb")
+        if callable(cb):
+            reconnected_cb = cb  # type: ignore[assignment]
+        return stub
+
+    monkeypatch.setattr(settings, "nats_url", "nats://127.0.0.1:4222")
+    monkeypatch.setattr(nats, "connect", fake_connect)
+    monkeypatch.setattr(queue, "CONNECT_RETRY_AFTER_SECONDS", 60.0)
+
+    assert await queue.publish_extract(uuid.uuid4()) is True
+    assert reconnected_cb is not None
+    stub.publish_calls = 0
+
+    # Simulate client disconnect during an outage.
+    stub.is_connected = False
+    stub.publish_error = ConnectionReconnectingError()
+    jobs = [queue.Job("extract", uuid.uuid4()) for _ in range(10)]
+    assert await queue.dispatch(jobs) == 0
+    assert stub.publish_calls == 1
+    assert queue.status() == "unreachable"
+
+    # Firing reconnected_cb clears backoff immediately without waiting 60 s.
+    stub.is_connected = True
+    stub.publish_error = None
+    await reconnected_cb()
+    assert queue.status() == "connected"
+    assert await queue.publish_extract(uuid.uuid4()) is True
+    assert stub.publish_calls == 2
+
+
+async def test_close_bounds_hanging_drain_and_falls_back_to_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub = _StubClient()
+    stub.hang_drain = True
+    queue._nc = stub  # type: ignore[assignment]
+    queue._js = stub  # type: ignore[assignment]
+    monkeypatch.setattr(queue, "DRAIN_TIMEOUT_SECONDS", 0.1, raising=False)
+
+    t0 = time.monotonic()
+    await asyncio.wait_for(queue.close(), 1.0)
+    elapsed = time.monotonic() - t0
+
+    assert hasattr(queue, "DRAIN_TIMEOUT_SECONDS")
+    assert elapsed < 0.5
+    assert stub.close_calls == 1
+    assert stub.is_closed is True
+    assert queue._nc is None
+    assert queue._js is None

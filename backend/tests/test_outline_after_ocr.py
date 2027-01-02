@@ -538,20 +538,26 @@ async def test_extraction_does_not_reset_a_status_that_changed_meanwhile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The outline worker drops its result when the status is no longer
-    'running', so extraction must not write back the one it read."""
-    aid = await _attachment(client, _pdf(), outline_status="queued")
-    get = AsyncSession.get
+    'running', so extraction must not write back a stale status."""
+    from sqlalchemy.dialects.postgresql import Insert as PgInsert
 
-    async def get_then_start_outline(self: Any, entity: Any, *args: Any) -> Any:
-        row = await get(self, entity, *args)
-        if entity is AttachmentProcessing:
-            monkeypatch.setattr(AsyncSession, "get", get)
+    aid = await _attachment(client, _pdf(), outline_status="queued")
+    orig_execute = AsyncSession.execute
+
+    async def start_outline_before_upsert(
+        self: Any, stmt: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        if (
+            isinstance(stmt, PgInsert)
+            and stmt.table.name == "attachment_processing"
+        ):
+            monkeypatch.setattr(AsyncSession, "execute", orig_execute)
             await _db_client.SqlBackend().upsert_processing(
                 aid, {"outline_status": "running"}
             )
-        return row
+        return await orig_execute(self, stmt, *args, **kwargs)
 
-    monkeypatch.setattr(AsyncSession, "get", get_then_start_outline)
+    monkeypatch.setattr(AsyncSession, "execute", start_outline_before_upsert)
     await extract.extract_attachment(aid)
     assert await _status(aid) == "running"
 
