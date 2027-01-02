@@ -139,16 +139,46 @@ async def test_subscribing_needs_the_parent_to_be_open(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(settings, "admin_emails", ["admin@example.com"])
-    await login(client, "admin@example.com")
-    closed = await _make_shared_space(client, "Closed", "closed")
+    admin_id = await login(client, "admin@example.com")
+    closed = await _make_shared_space(client, "Secret Vault", "closed")
+    admin_personal = await _personal_slug(client)
 
-    await login(client, "eng@example.com", link=True)
+    # A caller with no role in a private, non-subscribable space must see the
+    # exact same 404 as for a nonexistent slug, without leaking the space name.
+    eng_id = await login(client, "eng@example.com", link=True)
     personal = await _personal_slug(client)
-    r = await client.post(
+    r_private = await client.post(
         f"/api/spaces/{personal}/inherits", json={"parent_slug": closed}
     )
-    assert r.status_code == 403
-    assert "not open" in r.json()["detail"]
+    r_missing = await client.post(
+        f"/api/spaces/{personal}/inherits", json={"parent_slug": "no-such-space"}
+    )
+    assert r_private.status_code == 404
+    assert r_missing.status_code == 404
+    assert r_private.json() == r_missing.json()
+    assert "Secret Vault" not in r_private.text
+
+    # Once the caller has read access (e.g. viewer), subscribing still fails
+    # with 403 explaining that the space is not open for inheritance.
+    await client.post("/auth/switch", json={"user_id": admin_id})
+    await client.post(
+        f"/api/spaces/{closed}/members",
+        json={"email": "eng@example.com", "role": "viewer"},
+    )
+    await client.post("/auth/switch", json={"user_id": eng_id})
+    r_viewer = await client.post(
+        f"/api/spaces/{personal}/inherits", json={"parent_slug": closed}
+    )
+    assert r_viewer.status_code == 403
+    assert "not open" in r_viewer.json()["detail"]
+
+    # The parent space's own owner subscribing another space they own also gets 403.
+    await client.post("/auth/switch", json={"user_id": admin_id})
+    r_owner = await client.post(
+        f"/api/spaces/{admin_personal}/inherits", json={"parent_slug": closed}
+    )
+    assert r_owner.status_code == 403
+    assert "not open" in r_owner.json()["detail"]
 
 
 async def test_only_the_child_owner_can_subscribe(

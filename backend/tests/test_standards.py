@@ -410,3 +410,93 @@ async def test_pins_survive_unsubscribing(
     )
     pins = (await client.get(f"/api/spaces/{slug}/pins")).json()
     assert [p["label"] for p in pins] == ["2007"]
+
+
+async def test_pinning_private_revision_returns_404_without_leaking_label(
+    client: AsyncClient, project: tuple[str, str, dict[str, str]]
+) -> None:
+    import uuid
+
+    slug, family_id, _ids = project
+    admin_id = (await client.get("/api/me")).json()["id"]
+
+    # Another user files a private revision of the same family in their own space.
+    await login(client, "bob@example.com", link=True)
+    bob_personal = await _personal_slug(client)
+    private_item = await _add_standard(
+        client,
+        bob_personal,
+        designation="ACME 1234",
+        label="PRIVATE-REV-99",
+        issued_on="2025-01-01",
+    )
+
+    await client.post("/auth/switch", json={"user_id": admin_id})
+    r_private = await client.put(
+        f"/api/spaces/{slug}/pins/{family_id}",
+        json={"item_id": private_item},
+    )
+    r_missing = await client.put(
+        f"/api/spaces/{slug}/pins/{family_id}",
+        json={"item_id": str(uuid.uuid4())},
+    )
+    assert r_private.status_code == 404
+    assert r_missing.status_code == 404
+    assert r_private.json() == r_missing.json()
+    assert r_private.json()["detail"] == "Item not found"
+    assert "PRIVATE-REV-99" not in r_private.text
+
+
+async def test_pinning_trashed_revision_returns_404_without_leaking_label(
+    client: AsyncClient, project: tuple[str, str, dict[str, str]]
+) -> None:
+    slug, family_id, ids = project
+    trashed_id = ids["2007"]
+    r_del = await client.delete(f"/api/items/{trashed_id}")
+    assert r_del.status_code == 204
+
+    r = await client.put(
+        f"/api/spaces/{slug}/pins/{family_id}",
+        json={"item_id": trashed_id},
+    )
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Item not found"
+    assert "2007" not in r.text
+
+
+async def test_pinning_private_family_returns_404_without_leaking_designation(
+    client: AsyncClient, project: tuple[str, str, dict[str, str]]
+) -> None:
+    import uuid
+
+    slug, _family_id, ids = project
+    admin_id = (await client.get("/api/me")).json()["id"]
+
+    # Another user creates a family that exists only in their private space.
+    await login(client, "bob@example.com", link=True)
+    bob_personal = await _personal_slug(client)
+    bob_item = await _add_standard(
+        client,
+        bob_personal,
+        designation="PRIVATE-STD-777",
+        body="PRIV",
+        label="Ed. 1",
+        issued_on="2024-05-01",
+    )
+    bob_revs = (await client.get(f"/api/items/{bob_item}/revisions")).json()
+    private_family_id = bob_revs["family"]["id"]
+
+    await client.post("/auth/switch", json={"user_id": admin_id})
+    r_private = await client.put(
+        f"/api/spaces/{slug}/pins/{private_family_id}",
+        json={"item_id": ids["2007"]},
+    )
+    r_missing = await client.put(
+        f"/api/spaces/{slug}/pins/{uuid.uuid4()}",
+        json={"item_id": ids["2007"]},
+    )
+    assert r_private.status_code == 404
+    assert r_missing.status_code == 404
+    assert r_private.json() == r_missing.json()
+    assert r_private.json()["detail"] == "Standard not found"
+    assert "PRIVATE-STD-777" not in r_private.text

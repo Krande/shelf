@@ -493,20 +493,36 @@ async def set_pin(
     )
     assert space is not None
 
-    family = await db.get(StandardFamily, family_id)
+    family = (
+        await db.execute(
+            select(StandardFamily)
+            .join(
+                StandardRevision,
+                StandardRevision.family_id == StandardFamily.id,
+            )
+            .join(Item, Item.id == StandardRevision.item_id)
+            .where(
+                StandardFamily.id == family_id,
+                Item.deleted_at.is_(None),
+                Item.space_id.in_(readable_item_space_ids(user.id)),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
     if family is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Standard not found")
 
-    revision = await db.get(StandardRevision, payload.item_id)
+    item = await _readable_item(db, user, payload.item_id)
+
+    revision = await db.get(StandardRevision, item.id)
     if revision is None or revision.family_id != family.id:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             f"That item is not a revision of {family.designation}",
         )
 
-    item = await db.get(Item, payload.item_id)
     sources = await item_source_space_ids(db, space.id)
-    if item is None or item.deleted_at is not None or item.space_id not in sources:
+    if item.space_id not in sources:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             f"{family.designation} {revision.label} isn't in this space or "

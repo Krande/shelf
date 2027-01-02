@@ -163,14 +163,10 @@ async def _check_collections(
         )
     for cid in collection_ids:
         coll = await db.get(Collection, cid)
-        if coll is None:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
-                f"Unknown collection {cid}",
-            )
-        # Confirm access via the space. A token can only ever be
-        # scoped to collections the minter can already reach.
-        space = await db.get(Space, coll.space_id)
+        # Confirm access via the space. A token can only ever be scoped to
+        # collections the minter can already reach, and a missing collection
+        # must be indistinguishable from one in an unreadable space.
+        space = await db.get(Space, coll.space_id) if coll is not None else None
         if space is None or (await effective_role(db, space, user.id))[0] is None:
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST,

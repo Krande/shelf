@@ -95,6 +95,65 @@ async def test_create_token_rejects_collection_owned_by_other(
     assert r.status_code == 400
 
 
+async def test_token_collection_validation_hides_existence(
+    client: AsyncClient,
+) -> None:
+    import uuid
+
+    await _login(client, "alice@example.com")
+    alice_slug = f"u-{(await client.get('/api/me')).json()['id'].replace('-', '')[:8]}"
+    coll = (
+        await client.post(
+            f"/api/spaces/{alice_slug}/collections", json={"name": "Private"}
+        )
+    ).json()
+    private_id = str(coll["id"])
+    missing_id = str(uuid.uuid4())
+
+    await client.post("/auth/logout")
+    await _login(client, "mallory@example.com")
+
+    r_private = await client.post(
+        "/api/me/tokens",
+        json={
+            "name": "t1",
+            "scopes": ["search"],
+            "allowed_collection_ids": [private_id],
+        },
+    )
+    r_missing = await client.post(
+        "/api/me/tokens",
+        json={
+            "name": "t2",
+            "scopes": ["search"],
+            "allowed_collection_ids": [missing_id],
+        },
+    )
+    assert r_private.status_code == 400
+    assert r_missing.status_code == 400
+    assert r_private.json()["detail"].replace(private_id, "<id>") == r_missing.json()[
+        "detail"
+    ].replace(missing_id, "<id>")
+    assert r_private.json()["detail"] == f"Collection {private_id} is not one you can access"
+    assert r_missing.json()["detail"] == f"Collection {missing_id} is not one you can access"
+
+    # PATCH /api/me/tokens/{id} uses the same check and must match too.
+    _, tok = await _make_token(client)
+    p_private = await client.patch(
+        f"/api/me/tokens/{tok['id']}",
+        json={"allowed_collection_ids": [private_id]},
+    )
+    p_missing = await client.patch(
+        f"/api/me/tokens/{tok['id']}",
+        json={"allowed_collection_ids": [missing_id]},
+    )
+    assert p_private.status_code == 400
+    assert p_missing.status_code == 400
+    assert p_private.json()["detail"].replace(private_id, "<id>") == p_missing.json()[
+        "detail"
+    ].replace(missing_id, "<id>")
+
+
 async def test_update_token_changes_fields_and_keeps_secret(
     client: AsyncClient,
 ) -> None:
