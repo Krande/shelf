@@ -78,12 +78,13 @@ def run_ocr(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> 
     """An OCR run with either engine."""
     runs = 0
 
-    async def fake(_aid: uuid.UUID, body: bytes) -> bytes:
+    async def fake(_aid: uuid.UUID, source: Path, target: Path) -> bool:
         nonlocal runs
         runs += 1
-        doc = fitz.open("pdf", body)
+        doc = fitz.open("pdf", source.read_bytes())  # noqa: ASYNC240
         doc.set_metadata({"title": f"ocr {runs}"})
-        return bytes(doc.tobytes())
+        target.write_bytes(doc.tobytes())  # noqa: ASYNC240
+        return True
 
     monkeypatch.setattr(ocr, "_run_ocrmypdf_async", fake)
     monkeypatch.setattr(olmocr, "_run_olmocr_async", fake)
@@ -255,7 +256,7 @@ async def test_a_generated_copy_does_not_hide_an_ocr_without_headings(
     aid = await _attachment(client, _pdf())
     await outline.outline_attachment(aid)
     await run_ocr(aid)
-    monkeypatch.setattr(outline, "_build_outline", lambda _body: (None, []))
+    monkeypatch.setattr(outline, "_build_outline", lambda *_: (False, []))
     await outline.outline_attachment(aid)
     assert await _shown(aid) == ("ocr 1", [])
     assert await _status(aid) == "done"
@@ -419,11 +420,11 @@ async def test_a_run_from_before_the_ocr_leaves_the_next_one_alone(
     """Two workers: the first read the PDF before OCR and finishes while
     the second is working on the OCR copy."""
     aid = await _raced_attachment(client, monkeypatch, backend, headings)
-    first = Gate(monkeypatch, outline, "_fetch_body", after=True)
+    first = Gate(monkeypatch, outline, "fetch_file", after=True)
     old = await first.hold(outline.outline_attachment(aid))
     await run_ocr(aid)
     assert published == ["outline", "extract"]
-    second = Gate(monkeypatch, outline, "_fetch_body", after=True)
+    second = Gate(monkeypatch, outline, "fetch_file", after=True)
     new = await second.hold(outline.outline_attachment(aid))
 
     await first.release(old)
@@ -446,7 +447,7 @@ _LATE = [
 def _late_gate(monkeypatch: pytest.MonkeyPatch, where: str) -> Gate:
     db = _db_client.get_db()
     if where == "put":
-        return Gate(monkeypatch, outline, "_put_body", after=True)
+        return Gate(monkeypatch, outline, "put_file", after=True)
     if where == "insert":
         return Gate(
             monkeypatch,
@@ -501,7 +502,7 @@ async def test_done_written_by_an_older_run_does_not_drop_the_newer_result(
     first = _late_gate(monkeypatch, "done")
     old = await first.hold(outline.outline_attachment(aid))
     await run_ocr(aid)
-    second = Gate(monkeypatch, outline, "_fetch_body", after=True)
+    second = Gate(monkeypatch, outline, "fetch_file", after=True)
     new = await second.hold(outline.outline_attachment(aid))
     await first.release(old)
     assert await _status(aid) == "done"
@@ -523,7 +524,7 @@ async def test_a_second_message_after_a_finished_run_does_nothing(
     await outline.outline_attachment(aid)
     await _assert_made_from_the_ocr_copy(aid, True)
 
-    def fail(_body: bytes) -> Any:
+    def fail(*_: object) -> Any:
         raise AssertionError("built again")
 
     monkeypatch.setattr(outline, "_build_outline", fail)
@@ -577,11 +578,12 @@ async def test_the_decision_works_over_the_worker_api(
 
 
 @pytest.mark.skipif(shutil.which("ocrmypdf") is None, reason="needs ocrmypdf")
-async def test_ocrmypdf_keeps_bookmarks(client: AsyncClient) -> None:
+async def test_ocrmypdf_keeps_bookmarks(client: AsyncClient, tmp_path: Path) -> None:
     aid = await _attachment(client, b"")
-    out = await ocr._run_ocrmypdf_async(aid, _pdf(OWN_TOC))
-    assert out is not None
-    assert fitz.open("pdf", out).get_toc() == OWN_TOC
+    source, target = tmp_path / "in.pdf", tmp_path / "out.pdf"
+    source.write_bytes(_pdf(OWN_TOC))
+    assert await ocr._run_ocrmypdf_async(aid, source, target)
+    assert fitz.open(str(target)).get_toc() == OWN_TOC
 
 
 def test_olmocr_runner_keeps_bookmarks(

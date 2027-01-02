@@ -4,8 +4,12 @@
 upload, which also deletes the OCR and outline copies. A worker compares
 the status before it stores a result, but the status can change right
 after that. So both worker backends (direct SQL and ``/api/v1/worker``)
-write through here, where the processing row is locked first: a status
+write through here, where the processing row is locked before the write: a status
 change is either seen, or waits until the worker's write is committed.
+
+The attachment is locked before the processing row, here as everywhere
+that takes both. Deleting an attachment locks it and then cascades to the
+processing row, which may have appeared only after the delete began.
 
 The status alone isn't enough once the job has been asked for again: a run
 from before the restore then finds ``queued``, ``running`` or ``done``. So
@@ -29,6 +33,19 @@ CANCELLED = "cancelled"
 # The jobs that can be cancelled. Each one's columns, and the kind of the
 # copies it makes, start with this name.
 CANCELLABLE = ("ocr", "outline")
+
+
+async def _lock_attachment(db: AsyncSession, aid: uuid.UUID) -> bool:
+    """Keep the attachment until the transaction ends. False when it is gone.
+
+    A key-share lock: it holds off a delete only, not an update of the row.
+    """
+    found = await db.scalar(
+        select(Attachment.id)
+        .where(Attachment.id == aid)
+        .with_for_update(read=True, key_share=True)
+    )
+    return found is not None
 
 
 async def _locked_statuses(db: AsyncSession, aid: uuid.UUID) -> dict[str, str]:
@@ -67,6 +84,8 @@ async def may_store_copy(
     """Whether a finished run may still add its copy, made from
     ``parent_storage_key``; the answer holds until the caller's transaction
     ends."""
+    if not await _lock_attachment(db, aid):
+        return False
     if (await _locked_statuses(db, aid)).get(kind) == CANCELLED:
         return False
     return await _has_pdf(db, aid, parent_storage_key)
@@ -87,8 +106,11 @@ async def write_worker_fields(
 
     With ``parent_storage_key``, the PDF the run reads, the whole report is
     dropped when that is gone. The status then belongs to whatever came
-    after: the restore, or a newer request.
+    after: the restore, or a newer request. So is a report about an
+    attachment that is gone.
     """
+    if not await _lock_attachment(db, aid):
+        return
     statuses = await _locked_statuses(db, aid)
     if parent_storage_key is not None and not await _has_pdf(
         db, aid, parent_storage_key

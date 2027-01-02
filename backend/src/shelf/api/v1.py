@@ -29,7 +29,6 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import RedirectResponse
-from obstore import put_async
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import ColumnElement, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
@@ -897,7 +896,6 @@ async def upload(
     att_id = uuid.uuid4()
     storage_key = attachment_storage_key(item.space_id, item.id, att_id)
     body = await file.read()
-    await put_async(storage.get_store(), storage_key, body)
 
     att = Attachment(
         id=att_id,
@@ -916,12 +914,14 @@ async def upload(
         uploaded_at=_utcnow(),
         created_by=auth.user.id,
     )
-    db.add(att)
-    jobs = await extraction.mark_for_processing(db, att)
-    if created_item is not None:
-        _audit_item_create(db, auth, created_item)
-    _audit_upload(db, auth, item, att)
-    await db.commit()
+    async with uploads.stored_for_new_row(
+        db, storage_key, body, existing_item_id=item_id
+    ):
+        db.add(att)
+        jobs = await extraction.mark_for_processing(db, att)
+        if created_item is not None:
+            _audit_item_create(db, auth, created_item)
+        _audit_upload(db, auth, item, att)
     await queue.dispatch(jobs)
     await db.refresh(att)
     if created_item is not None:

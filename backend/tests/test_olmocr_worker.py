@@ -102,8 +102,9 @@ async def test_olmocr_roundtrip_writes_derivation_and_chains_jobs(
 
     new_bytes = b"olmocr-pdf-bytes"
 
-    async def fake_run(_aid: uuid.UUID, _body: bytes) -> bytes:
-        return new_bytes
+    async def fake_run(_aid: uuid.UUID, _source: Path, target: Path) -> bool:
+        target.write_bytes(new_bytes)  # noqa: ASYNC240
+        return True
 
     monkeypatch.setattr(olmocr_mod, "_run_olmocr_async", fake_run)
 

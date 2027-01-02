@@ -33,13 +33,20 @@ import logging
 import os
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 import httpx
-import obstore
 
 from .. import config
 from ..services import conversion, queue, storage
 from ._db_client import get_db
+from ._files import (
+    CHUNK_BYTES,
+    check_pdf_written,
+    fetch_file,
+    put_file,
+    scratch_dir,
+)
 from ._text import storable_text
 
 log = logging.getLogger("shelf.worker.convert")
@@ -52,9 +59,6 @@ CONVERT_TIMEOUT_SECONDS = float(
 
 # How much of a failure's message to keep on the row for the uploader.
 _ERROR_CHARS = 2000
-
-# How much of an image upload is in memory while it is written to disk.
-_CHUNK_BYTES = 8 * 1024 * 1024
 
 _gotenberg_version: str | None = None
 
@@ -129,12 +133,9 @@ async def convert_attachment(attachment_id: str | uuid.UUID) -> None:
             ) or conversion.extension_for_content_type(att.content_type)
             sizes = await _convert_image(att.storage_key, new_key, ext or "")
         else:
-            body = await _fetch_body(att.storage_key)
-            pdf = await _office_to_pdf(body, att.filename, att.content_type)
-            if not pdf.startswith(b"%PDF"):
-                raise RuntimeError("renderer returned something that isn't a PDF")
-            await _put_body(new_key, pdf)
-            sizes = len(body), len(pdf)
+            sizes = await _convert_office(
+                att.storage_key, new_key, att.filename, att.content_type
+            )
     except Exception as e:
         # Kept on the row so the uploader sees why; the status stays
         # `running` until the redelivery cap turns it `failed`.
@@ -148,13 +149,16 @@ async def convert_attachment(attachment_id: str | uuid.UUID) -> None:
         )
         raise
 
-    await db.insert_derivation(
+    stored = await db.insert_derivation(
         aid,
         kind=conversion.CONVERT_KIND,
         storage_key=new_key,
         parent_storage_key=att.storage_key,
         engine=engine,
     )
+    if stored is None:
+        log.info("conversion of %s discarded; deleted while storing", aid)
+        return
     await db.upsert_processing(
         aid,
         {
@@ -198,10 +202,28 @@ async def mark_failed_terminal(attachment_id: str | uuid.UUID) -> None:
         log.exception("convert: resetting extraction_status failed for %s", aid)
 
 
+async def _convert_office(
+    key: str, new_key: str, filename: str, content_type: str | None
+) -> tuple[int, int]:
+    """Render through Gotenberg, both ways through files. Returns the sizes
+    of the upload and of the PDF."""
+    with scratch_dir() as tmp:
+        source, target = tmp / "upload", tmp / "converted.pdf"
+        await fetch_file(key, source)
+        await _office_to_pdf(source, target, filename, content_type)
+        with open(target, "rb") as f:  # noqa: ASYNC230 (local, five bytes)
+            if f.read(4) != b"%PDF":
+                raise RuntimeError("renderer returned something that isn't a PDF")
+        check_pdf_written(target)
+        await put_file(new_key, target)
+        return source.stat().st_size, target.stat().st_size
+
+
 async def _office_to_pdf(
-    body: bytes, filename: str, content_type: str | None
-) -> bytes:
-    """POST the file to Gotenberg's LibreOffice route.
+    source: Path, target: Path, filename: str, content_type: str | None
+) -> None:
+    """POST the file to Gotenberg's LibreOffice route; write the answer to
+    ``target``.
 
     LibreOffice picks its import filter from the file name, so the part
     is sent under a neutral name with the right extension rather than
@@ -211,16 +233,21 @@ async def _office_to_pdf(
     ext = conversion.extension(filename)
     if not ext:
         ext = conversion.extension_for_content_type(content_type) or ""
-    files = {"files": (f"document{ext}", body, "application/octet-stream")}
-    async with httpx.AsyncClient(timeout=CONVERT_TIMEOUT_SECONDS) as c:
-        r = await c.post(
-            f"{_gotenberg_base()}/forms/libreoffice/convert", files=files
-        )
-    if r.status_code != 200:
-        raise RuntimeError(
-            f"gotenberg {r.status_code}: {r.text.strip()[:500]}"
-        )
-    return r.content
+    url = f"{_gotenberg_base()}/forms/libreoffice/convert"
+    # httpx reads an open file piece by piece as it sends it.
+    with open(source, "rb") as upload, open(target, "wb") as out:  # noqa: ASYNC230
+        files = {"files": (f"document{ext}", upload, "application/octet-stream")}
+        async with (
+            httpx.AsyncClient(timeout=CONVERT_TIMEOUT_SECONDS) as c,
+            c.stream("POST", url, files=files) as r,
+        ):
+            if r.status_code != 200:
+                await r.aread()
+                raise RuntimeError(
+                    f"gotenberg {r.status_code}: {r.text.strip()[:500]}"
+                )
+            async for chunk in r.aiter_bytes(CHUNK_BYTES):
+                await asyncio.to_thread(out.write, chunk)
 
 
 async def _convert_image(key: str, new_key: str, ext: str) -> tuple[int, int]:
@@ -231,35 +258,12 @@ async def _convert_image(key: str, new_key: str, ext: str) -> tuple[int, int]:
     Everything goes through files, which are removed however this ends.
     Returns the sizes of the upload and of the PDF.
     """
-    import tempfile
-    from pathlib import Path
-
     from .image_pdf import convert_file
 
-    with tempfile.TemporaryDirectory(prefix="shelf-convert-") as tmp:
-        source, target = Path(tmp, "upload"), Path(tmp, "converted.pdf")
-        uploaded = await _fetch_file(key, str(source))
+    with scratch_dir() as tmp:
+        source, target = tmp / "upload", tmp / "converted.pdf"
+        await fetch_file(key, source)
+        uploaded = (await asyncio.to_thread(source.stat)).st_size
         await convert_file(source, target, ext)
-        await obstore.put_async(storage.get_store(), new_key, target)
+        await put_file(new_key, target)
         return uploaded, (await asyncio.to_thread(target.stat)).st_size
-
-
-async def _fetch_body(storage_key: str) -> bytes:
-    res = await obstore.get_async(storage.get_store(), storage_key)
-    buf = await res.bytes_async()
-    return bytes(buf)
-
-
-async def _fetch_file(storage_key: str, path: str) -> int:
-    res = await obstore.get_async(storage.get_store(), storage_key)
-    with open(path, "wb") as f:  # noqa: ASYNC230 (local; the writes are in a thread)
-        async for chunk in res.stream(min_chunk_size=_CHUNK_BYTES):
-            await asyncio.to_thread(f.write, chunk)
-        written = f.tell()
-    if written != res.meta["size"]:
-        raise RuntimeError(f"storage sent {written} of {res.meta['size']} bytes")
-    return written
-
-
-async def _put_body(storage_key: str, body: bytes) -> None:
-    await obstore.put_async(storage.get_store(), storage_key, body)

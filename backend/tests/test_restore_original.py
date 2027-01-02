@@ -9,6 +9,7 @@ collected and run by the test.
 import asyncio
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import fitz
@@ -100,8 +101,9 @@ def jobs(monkeypatch: pytest.MonkeyPatch) -> list[Job]:
 
 @pytest.fixture(autouse=True)
 def engines(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def recognise(_aid: uuid.UUID, _body: bytes) -> bytes:
-        return RECOGNISED
+    async def recognise(_aid: uuid.UUID, _source: Path, target: Path) -> bool:
+        target.write_bytes(RECOGNISED)  # noqa: ASYNC240
+        return True
 
     monkeypatch.setattr(ocr, "_run_ocrmypdf_async", recognise)
     monkeypatch.setattr(olmocr, "_run_olmocr_async", recognise)
@@ -549,9 +551,9 @@ async def test_a_run_under_way_brings_nothing_back(
     if moment == "before_running":
         restore_after(db, "get_processing")
     elif moment == "computing":
-        restore_after(worker, "_fetch_body")
+        restore_after(worker, "fetch_file")
     elif moment == "storing":
-        restore_after(worker, "_put_body")
+        restore_after(worker, "put_file")
     elif moment == "stored":
         restore_after(db, "insert_derivation")
     else:
@@ -668,9 +670,10 @@ async def test_ocr_never_starts_from_a_copy_a_restore_deletes(
         await _add_copy(aid, made, RECOGNISED)
     read: list[bytes] = []
 
-    async def recognise(_aid: uuid.UUID, body: bytes) -> bytes:
-        read.append(body)
-        return RECOGNISED
+    async def recognise(_aid: uuid.UUID, source: Path, target: Path) -> bool:
+        read.append(source.read_bytes())  # noqa: ASYNC240
+        target.write_bytes(RECOGNISED)  # noqa: ASYNC240
+        return True
 
     monkeypatch.setattr(ocr, "_run_ocrmypdf_async", recognise)
     monkeypatch.setattr(olmocr, "_run_olmocr_async", recognise)

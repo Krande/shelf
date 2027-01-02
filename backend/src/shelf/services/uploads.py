@@ -4,14 +4,21 @@ Shared by the /complete routes and the clean-up of stale pending rows, so
 an upload ends the same way whichever of them gets to it.
 """
 
+import asyncio
+import contextlib
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
+import obstore
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..db import session_factory
 from ..models import Attachment, Item, User
-from . import extraction, queue
+from . import extraction, queue, storage
 from .audit import AuditAction, Via, record
 
 
@@ -67,3 +74,51 @@ async def finish_upload(
     await db.commit()
     await queue.dispatch(jobs)
     return True
+
+
+@asynccontextmanager
+async def stored_for_new_row(
+    db: AsyncSession, key: str, body: bytes, *, existing_item_id: uuid.UUID | None
+) -> AsyncIterator[None]:
+    """Store ``body`` at the new ``key``, then commit the row that the block
+    adds to name it. The object is deleted again when it is certain that
+    the row wasn't written::
+
+        async with stored_for_new_row(db, key, body, existing_item_id=item.id):
+            db.add(att)
+
+    A commit can fail after it went through, by a lost connection. The
+    object then stays, unless the database refused the row or the item,
+    one that was there before this transaction, is gone.
+    ``scripts.storage_report`` finds what is left over.
+    """
+    committing = False
+    try:
+        await obstore.put_async(storage.get_store(), key, body)
+        yield
+        # What the database refuses, it refuses here.
+        await db.flush()
+        committing = True
+        await db.commit()
+    except BaseException as e:  # a cancelled request too
+        if (
+            not committing
+            or isinstance(e, IntegrityError)
+            or await _is_gone(existing_item_id)
+        ):
+            # Before the rollback, which fails on a lost connection.
+            await storage.discard_objects([key])
+        with contextlib.suppress(Exception):
+            await db.rollback()
+        raise
+
+
+async def _is_gone(item_id: uuid.UUID | None) -> bool:
+    if item_id is None:
+        return False
+    try:
+        async with asyncio.timeout(storage.LOOKUP_TIMEOUT_SECONDS):
+            async with session_factory() as db:
+                return await db.get(Item, item_id) is None
+    except Exception:
+        return False  # no answer

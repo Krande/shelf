@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 
 from .. import config
 from ..services import queue as queue_svc
+from ._files import remove_abandoned_dirs
 
 if TYPE_CHECKING:
     from nats.js import JetStreamContext
@@ -231,6 +232,8 @@ async def _run() -> None:
             os.environ.get("SHELF_WORKER_CONSUMERS"),
         )
         sys.exit(2)
+
+    remove_abandoned_dirs()
 
     js = await queue_svc._connect()
     if js is None:

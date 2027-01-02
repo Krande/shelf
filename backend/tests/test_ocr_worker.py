@@ -9,6 +9,7 @@ state transitions, and the re-extract publish.
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 from typing import Any
 
 import obstore
@@ -81,8 +82,9 @@ async def test_ocr_roundtrip_writes_back_and_reextracts(
 
     new_bytes = b"ocrd-pdf-bytes"
 
-    async def fake_run(_aid: uuid.UUID, _body: bytes) -> bytes:
-        return new_bytes
+    async def fake_run(_aid: uuid.UUID, _source: Path, target: Path) -> bool:
+        target.write_bytes(new_bytes)  # noqa: ASYNC240
+        return True
 
     monkeypatch.setattr(ocr_mod, "_run_ocrmypdf_async", fake_run)
 
@@ -148,7 +150,7 @@ async def test_ocr_roundtrip_writes_back_and_reextracts(
 async def test_ocr_run_returning_none_means_cancelled(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """If ``_run_ocrmypdf_async`` returns None (cancel poller killed
+    """If ``_run_ocrmypdf_async`` returns False (cancel poller killed
     the subprocess), the worker writes nothing to storage and the
     extract republish is skipped — the row's ocr_status stays
     'cancelled' as set by the API endpoint."""
@@ -163,14 +165,12 @@ async def test_ocr_run_returning_none_means_cancelled(
 
     monkeypatch.setattr(storage, "presign_upload", fake_presign_upload)
 
-    async def fake_run_returns_none(
-        _aid: uuid.UUID, _body: bytes
-    ) -> bytes | None:
-        return None  # subprocess was killed mid-run
+    async def fake_run_cancelled(
+        _aid: uuid.UUID, _source: Path, _target: Path
+    ) -> bool:
+        return False  # subprocess was killed mid-run
 
-    monkeypatch.setattr(
-        ocr_mod, "_run_ocrmypdf_async", fake_run_returns_none
-    )
+    monkeypatch.setattr(ocr_mod, "_run_ocrmypdf_async", fake_run_cancelled)
 
     slug = await _login(client)
     att = await _make_pdf_attachment(client, slug, b"original")
