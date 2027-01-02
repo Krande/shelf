@@ -279,10 +279,10 @@ async def test_conversion_error_is_storable(
         att.filename, att.content_type = "p.png", "image/png"
         await db.commit()
 
-    def fail(_body: bytes, _ext: str) -> bytes:
+    async def fail(_key: str, _new_key: str, _ext: str) -> tuple[int, int]:
         raise RuntimeError("bad\x00 frame \ud83d")
 
-    monkeypatch.setattr(convert_mod, "_image_to_pdf", fail)
+    monkeypatch.setattr(convert_mod, "_convert_image", fail)
     with pytest.raises(RuntimeError, match="bad"):
         await convert_mod.convert_attachment(aid)
 

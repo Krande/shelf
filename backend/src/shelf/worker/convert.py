@@ -17,9 +17,10 @@ Two renderers, picked by ``conversion.route_for``:
   process that likes to hang on hostile input; keeping it in its own
   container keeps it out of this image and lets it be restarted and
   sized on its own.
-* images are wrapped by PyMuPDF in-process — no service needed, and the
-  frames keep their pixels. They come out with no text layer, which is
-  what sends them on to OCR.
+* images are wrapped by PyMuPDF in a child process
+  (``worker.image_pdf``) — no service needed, and the frames keep their
+  pixels. They come out with no text layer, which is what sends them on
+  to OCR.
 
 The upload itself is never touched: the download button still returns
 what was put in, and a re-run writes a fresh derivation beside the old.
@@ -51,6 +52,9 @@ CONVERT_TIMEOUT_SECONDS = float(
 
 # How much of a failure's message to keep on the row for the uploader.
 _ERROR_CHARS = 2000
+
+# How much of an image upload is in memory while it is written to disk.
+_CHUNK_BYTES = 8 * 1024 * 1024
 
 _gotenberg_version: str | None = None
 
@@ -117,17 +121,20 @@ async def convert_attachment(attachment_id: str | uuid.UUID) -> None:
         {"convert_status": "running", "convert_engine": engine},
         clear=["convert_error"],
     )
+    new_key = storage.derived_key(att.storage_key, conversion.CONVERT_KIND)
     try:
-        body = await _fetch_body(att.storage_key)
         if route == "image":
             ext = conversion.extension(
                 att.filename
             ) or conversion.extension_for_content_type(att.content_type)
-            pdf = await asyncio.to_thread(_image_to_pdf, body, ext or "")
+            sizes = await _convert_image(att.storage_key, new_key, ext or "")
         else:
+            body = await _fetch_body(att.storage_key)
             pdf = await _office_to_pdf(body, att.filename, att.content_type)
-        if not pdf.startswith(b"%PDF"):
-            raise RuntimeError("renderer returned something that isn't a PDF")
+            if not pdf.startswith(b"%PDF"):
+                raise RuntimeError("renderer returned something that isn't a PDF")
+            await _put_body(new_key, pdf)
+            sizes = len(body), len(pdf)
     except Exception as e:
         # Kept on the row so the uploader sees why; the status stays
         # `running` until the redelivery cap turns it `failed`.
@@ -141,8 +148,6 @@ async def convert_attachment(attachment_id: str | uuid.UUID) -> None:
         )
         raise
 
-    new_key = storage.derived_key(att.storage_key, conversion.CONVERT_KIND)
-    await _put_body(new_key, pdf)
     await db.insert_derivation(
         aid,
         kind=conversion.CONVERT_KIND,
@@ -164,8 +169,7 @@ async def convert_attachment(attachment_id: str | uuid.UUID) -> None:
         "converted %s (%s, %d → %d bytes) via %s; extract enqueued",
         aid,
         att.filename,
-        len(body),
-        len(pdf),
+        *sizes,
         engine,
     )
 
@@ -219,23 +223,42 @@ async def _office_to_pdf(
     return r.content
 
 
-def _image_to_pdf(body: bytes, ext: str) -> bytes:
+async def _convert_image(key: str, new_key: str, ext: str) -> tuple[int, int]:
     """One page per frame (a multi-page TIFF stays multi-page), each
-    page the image's own size. PyMuPDF embeds the pixels rather than
-    re-encoding a JPEG, so nothing is lost on the way to OCR."""
-    import fitz
+    page the image's own size. A JPEG is embedded as it is, other pixels
+    are stored without loss, so nothing is lost on the way to OCR.
 
-    src = fitz.open(stream=body, filetype=ext.lstrip(".") or None)
-    try:
-        return bytes(src.convert_to_pdf())
-    finally:
-        src.close()
+    Everything goes through files, which are removed however this ends.
+    Returns the sizes of the upload and of the PDF.
+    """
+    import tempfile
+    from pathlib import Path
+
+    from .image_pdf import convert_file
+
+    with tempfile.TemporaryDirectory(prefix="shelf-convert-") as tmp:
+        source, target = Path(tmp, "upload"), Path(tmp, "converted.pdf")
+        uploaded = await _fetch_file(key, str(source))
+        await convert_file(source, target, ext)
+        await obstore.put_async(storage.get_store(), new_key, target)
+        return uploaded, (await asyncio.to_thread(target.stat)).st_size
 
 
 async def _fetch_body(storage_key: str) -> bytes:
     res = await obstore.get_async(storage.get_store(), storage_key)
     buf = await res.bytes_async()
     return bytes(buf)
+
+
+async def _fetch_file(storage_key: str, path: str) -> int:
+    res = await obstore.get_async(storage.get_store(), storage_key)
+    with open(path, "wb") as f:  # noqa: ASYNC230 (local; the writes are in a thread)
+        async for chunk in res.stream(min_chunk_size=_CHUNK_BYTES):
+            await asyncio.to_thread(f.write, chunk)
+        written = f.tell()
+    if written != res.meta["size"]:
+        raise RuntimeError(f"storage sent {written} of {res.meta['size']} bytes")
+    return written
 
 
 async def _put_body(storage_key: str, body: bytes) -> None:
