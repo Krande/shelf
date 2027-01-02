@@ -28,7 +28,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import obstore
-from sqlalchemy import delete, select
+from sqlalchemy import case, delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from ..db import session_factory
@@ -167,44 +167,45 @@ async def extract_attachment(attachment_id: str | uuid.UUID) -> None:
         needs_outline = assess_outline_need(toc_count, page_count)
         now = datetime.now(UTC)
 
-        # Phase B trigger: only auto-enqueue OCR when the row hasn't
-        # already been processed. ``done`` / ``running`` / ``failed``
-        # / ``cancelled`` all short-circuit so a re-extract doesn't
-        # loop, doesn't undo a deliberate cancel, and doesn't
-        # automatically retry a terminal failure — manual triggers
-        # (and the explicit Cancel/Restore actions in the SPA) are
-        # the user's escape hatches.
-        existing = await db.get(AttachmentProcessing, aid)
-        prior_ocr_status = existing.ocr_status if existing else "untouched"
-        should_enqueue_ocr = quality.needs_ocr and prior_ocr_status in (
-            "untouched",
-            "queued",
-        )
-        new_ocr_status = "queued" if should_enqueue_ocr else prior_ocr_status
+        # Phase B / Phase C triggers: advance ``untouched`` → ``queued``
+        # atomically inside the upsert so concurrent transitions
+        # (cancel, OCR completion, manual trigger, or a first-row
+        # insert) are never overwritten by a stale read. Flushing first
+        # locks the parent ``attachments`` row before PostgreSQL locks
+        # ``attachment_processing``, keeping one lock order across
+        # deletes, restores, and worker writes.
+        #
+        # An outline nobody asked for never replaces bookmarks the
+        # document already has, however few (``needs_outline`` may
+        # still call them thin); ``outline.queue_outline_after_ocr``
+        # goes by the same rule. A row already ``queued`` is re-published
+        # in case its message was lost; if not, the worker skips it.
+        auto_outline = needs_outline and toc_count == 0
+        upsert_set: dict[str, Any] = {
+            "assessed_at": now,
+            "page_count": page_count,
+            "text_chars": quality.text_chars,
+            "replacement_char_ratio": quality.replacement_char_ratio,
+            "alpha_ratio": quality.alpha_ratio,
+            "chars_per_page": quality.chars_per_page,
+            "toc_entry_count": toc_count,
+            "needs_ocr": quality.needs_ocr,
+            "needs_outline": needs_outline,
+            "updated_at": now,
+        }
+        if quality.needs_ocr:
+            upsert_set["ocr_status"] = case(
+                (AttachmentProcessing.ocr_status == "untouched", "queued"),
+                else_=AttachmentProcessing.ocr_status,
+            )
+        if auto_outline:
+            upsert_set["outline_status"] = case(
+                (AttachmentProcessing.outline_status == "untouched", "queued"),
+                else_=AttachmentProcessing.outline_status,
+            )
 
-        # Phase C trigger. An outline nobody asked for never replaces
-        # bookmarks the document has, however few (``needs_outline`` may
-        # still call them thin); ``outline.queue_outline_after_ocr`` goes
-        # by the same rule. A row already ``queued`` is an outline that
-        # was decided on or asked for and hasn't been made: its message
-        # may be lost, so publish it again whatever the document has. If
-        # it wasn't lost, the worker skips the second one.
-        prior_outline_status = (
-            existing.outline_status if existing else "untouched"
-        )
-        starts_outline = (
-            prior_outline_status == "untouched"
-            and needs_outline
-            and toc_count == 0
-        )
-        should_enqueue_outline = (
-            starts_outline or prior_outline_status == "queued"
-        )
-        new_outline_status = (
-            "queued" if starts_outline else prior_outline_status
-        )
-
-        await db.execute(
+        await db.flush()
+        stmt = (
             pg_insert(AttachmentProcessing)
             .values(
                 attachment_id=aid,
@@ -217,36 +218,23 @@ async def extract_attachment(attachment_id: str | uuid.UUID) -> None:
                 toc_entry_count=toc_count,
                 needs_ocr=quality.needs_ocr,
                 needs_outline=needs_outline,
-                ocr_status=new_ocr_status,
-                outline_status=new_outline_status,
+                ocr_status="queued" if quality.needs_ocr else "untouched",
+                outline_status="queued" if auto_outline else "untouched",
                 created_at=now,
                 updated_at=now,
             )
             .on_conflict_do_update(
                 index_elements=[AttachmentProcessing.attachment_id],
-                set_={
-                    "assessed_at": now,
-                    "page_count": page_count,
-                    "text_chars": quality.text_chars,
-                    "replacement_char_ratio": quality.replacement_char_ratio,
-                    "alpha_ratio": quality.alpha_ratio,
-                    "chars_per_page": quality.chars_per_page,
-                    "toc_entry_count": toc_count,
-                    "needs_ocr": quality.needs_ocr,
-                    "needs_outline": needs_outline,
-                    "ocr_status": new_ocr_status,
-                    # Only when it changes: the outline worker may have
-                    # moved on since the row was read, and drops its
-                    # result if it finds the status put back.
-                    **(
-                        {"outline_status": "queued"}
-                        if starts_outline
-                        else {}
-                    ),
-                    "updated_at": now,
-                },
+                set_=upsert_set,
+            )
+            .returning(
+                AttachmentProcessing.ocr_status,
+                AttachmentProcessing.outline_status,
             )
         )
+        final_ocr_status, final_outline_status = (await db.execute(stmt)).one()
+        should_enqueue_ocr = quality.needs_ocr and final_ocr_status == "queued"
+        should_enqueue_outline = final_outline_status == "queued"
 
         await db.commit()
         if should_enqueue_ocr:

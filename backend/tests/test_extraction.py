@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -567,3 +568,278 @@ async def test_fulltext_hits_other_user_404(
         params={"q": "unicorn"},
     )
     assert r.status_code == 404
+
+
+# ── concurrent processing-state updates during extraction ────────────────
+
+
+def _build_multipage_pdf(pages: int, text_per_page: str = "short") -> bytes:
+    """Build a PDF with ``pages`` pages and no outline bookmarks."""
+    from pypdf import PdfWriter
+    from pypdf.generic import (
+        ArrayObject,
+        DictionaryObject,
+        FloatObject,
+        NameObject,
+        NumberObject,
+        StreamObject,
+    )
+
+    writer = PdfWriter()
+    escaped = (
+        text_per_page.replace("\\", "\\\\")
+        .replace("(", "\\(")
+        .replace(")", "\\)")
+    )
+    cs = f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET".encode("latin-1")
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+            NameObject("/Encoding"): NameObject("/WinAnsiEncoding"),
+        }
+    )
+    font_ref = writer._add_object(font)
+    resources = DictionaryObject(
+        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})}
+    )
+    for _ in range(pages):
+        page = writer.add_blank_page(width=612, height=792)
+        stream = StreamObject()
+        stream._data = cs
+        page[NameObject("/Resources")] = resources
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        page[NameObject("/MediaBox")] = ArrayObject(
+            [
+                NumberObject(0),
+                NumberObject(0),
+                FloatObject(612),
+                FloatObject(792),
+            ]
+        )
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+async def _upload_pdf_attachment(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    body: bytes,
+) -> uuid.UUID:
+    import obstore
+
+    from shelf.db import session_factory
+    from shelf.models import Attachment
+
+    async def fake_presign_upload(_key: str, **_: object) -> str:
+        return "https://stub"
+
+    monkeypatch.setattr(storage, "presign_upload", fake_presign_upload)
+    slug = await _login(client)
+    item = (
+        await client.post(
+            f"/api/spaces/{slug}/items",
+            json={"item_type": "document", "data": {"title": "Doc"}},
+        )
+    ).json()
+    att = (
+        await client.post(
+            f"/api/items/{item['id']}/attachments",
+            json={"filename": "p.pdf", "content_type": "application/pdf"},
+        )
+    ).json()["attachment"]
+    await store_upload(att["id"])
+    await client.post(f"/api/attachments/{att['id']}/complete")
+    aid = uuid.UUID(att["id"])
+    async with session_factory() as db:
+        row = await db.get(Attachment, aid)
+        assert row is not None
+        await obstore.put_async(storage.get_store(), row.storage_key, body)
+    return aid
+
+
+async def _run_extract_with_concurrent_write(
+    monkeypatch: pytest.MonkeyPatch,
+    aid: uuid.UUID,
+    concurrent_write: Callable[[], Awaitable[None]],
+) -> tuple[list[uuid.UUID], list[uuid.UUID]]:
+    """Pause extraction right before its attachment_processing upsert, run
+    ``concurrent_write()`` in a separate committed session, then resume."""
+    from sqlalchemy.dialects.postgresql import Insert as PgInsert
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from shelf.worker import extract as extract_mod
+
+    ocr_published: list[uuid.UUID] = []
+    outline_published: list[uuid.UUID] = []
+
+    async def fake_publish_ocr(att_id: uuid.UUID) -> bool:
+        ocr_published.append(att_id)
+        return True
+
+    async def fake_publish_outline(att_id: uuid.UUID) -> bool:
+        outline_published.append(att_id)
+        return True
+
+    monkeypatch.setattr(extract_mod.queue, "publish_ocr", fake_publish_ocr)
+    monkeypatch.setattr(extract_mod.queue, "publish_outline", fake_publish_outline)
+
+    orig_execute = AsyncSession.execute
+    fired = False
+
+    async def hooked_execute(
+        self: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        nonlocal fired
+        if (
+            not fired
+            and isinstance(statement, PgInsert)
+            and statement.table.name == "attachment_processing"
+        ):
+            fired = True
+            await concurrent_write()
+        return await orig_execute(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "execute", hooked_execute)
+    await extract_mod.extract_attachment(aid)
+    assert fired
+    return ocr_published, outline_published
+
+
+@pytest.mark.parametrize("initial_status", ["queued", "running"])
+async def test_extract_preserves_concurrent_ocr_cancel(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    initial_status: str,
+) -> None:
+    from shelf.db import session_factory
+    from shelf.models import AttachmentProcessing
+
+    aid = await _upload_pdf_attachment(client, monkeypatch, _build_pdf("short scan"))
+    async with session_factory() as db:
+        db.add(AttachmentProcessing(attachment_id=aid, ocr_status=initial_status))
+        await db.commit()
+
+    async def cancel_ocr() -> None:
+        async with session_factory() as other:
+            row = await other.get(AttachmentProcessing, aid)
+            assert row is not None
+            row.ocr_status = "cancelled"
+            await other.commit()
+
+    ocr_published, _ = await _run_extract_with_concurrent_write(
+        monkeypatch, aid, cancel_ocr
+    )
+
+    async with session_factory() as db:
+        proc = await db.get(AttachmentProcessing, aid)
+        assert proc is not None
+        assert proc.ocr_status == "cancelled"
+    assert ocr_published == []
+
+
+async def test_extract_preserves_concurrent_ocr_completion(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shelf.db import session_factory
+    from shelf.models import AttachmentProcessing
+
+    aid = await _upload_pdf_attachment(client, monkeypatch, _build_pdf("short scan"))
+    async with session_factory() as db:
+        db.add(AttachmentProcessing(attachment_id=aid, ocr_status="running"))
+        await db.commit()
+
+    async def finish_ocr() -> None:
+        async with session_factory() as other:
+            row = await other.get(AttachmentProcessing, aid)
+            assert row is not None
+            row.ocr_status = "done"
+            await other.commit()
+
+    ocr_published, _ = await _run_extract_with_concurrent_write(
+        monkeypatch, aid, finish_ocr
+    )
+
+    async with session_factory() as db:
+        proc = await db.get(AttachmentProcessing, aid)
+        assert proc is not None
+        assert proc.ocr_status == "done"
+    assert ocr_published == []
+
+
+async def test_extract_preserves_concurrent_first_row_insert(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shelf.db import session_factory
+    from shelf.models import AttachmentProcessing
+
+    aid = await _upload_pdf_attachment(client, monkeypatch, _build_pdf("short scan"))
+
+    async def insert_cancelled() -> None:
+        async with session_factory() as other:
+            other.add(AttachmentProcessing(attachment_id=aid, ocr_status="cancelled"))
+            await other.commit()
+
+    ocr_published, _ = await _run_extract_with_concurrent_write(
+        monkeypatch, aid, insert_cancelled
+    )
+
+    async with session_factory() as db:
+        proc = await db.get(AttachmentProcessing, aid)
+        assert proc is not None
+        assert proc.ocr_status == "cancelled"
+    assert ocr_published == []
+
+
+@pytest.mark.parametrize(
+    ("initial_status", "concurrent_status"),
+    [
+        ("untouched", "cancelled"),
+        ("queued", "cancelled"),
+        ("running", "done"),
+    ],
+)
+async def test_extract_preserves_concurrent_outline_transition(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    initial_status: str,
+    concurrent_status: str,
+) -> None:
+    from shelf.db import session_factory
+    from shelf.models import AttachmentProcessing
+
+    # 30 pages with no bookmarks triggers needs_outline=True, toc_count=0.
+    aid = await _upload_pdf_attachment(
+        client,
+        monkeypatch,
+        _build_multipage_pdf(30, "a " * 80),
+    )
+    async with session_factory() as db:
+        db.add(
+            AttachmentProcessing(
+                attachment_id=aid,
+                outline_status=initial_status,
+            )
+        )
+        await db.commit()
+
+    async def transition_outline() -> None:
+        async with session_factory() as other:
+            row = await other.get(AttachmentProcessing, aid)
+            assert row is not None
+            row.outline_status = concurrent_status
+            await other.commit()
+
+    _, outline_published = await _run_extract_with_concurrent_write(
+        monkeypatch, aid, transition_outline
+    )
+
+    async with session_factory() as db:
+        proc = await db.get(AttachmentProcessing, aid)
+        assert proc is not None
+        assert proc.outline_status == concurrent_status
+    assert outline_published == []

@@ -692,26 +692,33 @@ async def test_a_run_given_up_after_a_restore_stays_cancelled(
 async def test_an_extraction_under_way_does_not_undo_the_statuses(
     admin: AsyncClient, jobs: list[Job], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The restore arrives between extraction reading the statuses and
-    writing them back."""
+    """The restore arrives while extraction is about to upsert the
+    processing row."""
+    from sqlalchemy.dialects.postgresql import Insert as PgInsert
+
     aid = await _upload(admin)
     await _keep_original(aid, original=SCAN, live=SCAN)
     jobs.clear()
     restores: list[asyncio.Task[httpx.Response]] = []
 
-    class Reading(AsyncSession):
-        async def get(self, entity: Any, *args: Any, **kwargs: Any) -> Any:
-            row = await super().get(entity, *args, **kwargs)
-            if entity is AttachmentProcessing:
+    class Upserting(AsyncSession):
+        async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+            if (
+                not restores
+                and isinstance(statement, PgInsert)
+                and statement.table.name == "attachment_processing"
+            ):
                 restores.append(asyncio.create_task(_restore(admin, aid)))
                 # Done by now, or waiting for this transaction.
                 await asyncio.wait(restores, timeout=0.5)
-            return row
+            return await super().execute(statement, *args, **kwargs)
 
     with monkeypatch.context() as m:
         real = session_factory
         m.setattr(
-            extract, "session_factory", lambda: Reading(real.kw["bind"], expire_on_commit=False)
+            extract,
+            "session_factory",
+            lambda: Upserting(real.kw["bind"], expire_on_commit=False),
         )
         await extract.extract_attachment(aid)
         assert (await restores[0]).status_code == 200
