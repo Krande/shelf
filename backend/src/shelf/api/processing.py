@@ -180,6 +180,7 @@ def _stage() -> Any:
 def _scope_filter(stmt: Any, user_id: uuid.UUID) -> Any:
     return stmt.where(
         Space.id.in_(readable_space_ids(user_id)),
+        Item.deleted_at.is_(None),
         conversion.is_document_clause(),
         Attachment.uploaded_at.is_not(None),
     )
@@ -291,12 +292,8 @@ async def stats(
             AttachmentProcessing,
             AttachmentProcessing.attachment_id == Attachment.id,
         )
-        .where(
-            Space.id.in_(readable_space_ids(user.id)),
-            conversion.is_document_clause(),
-            Attachment.uploaded_at.is_not(None),
-        )
     )
+    stmt = _scope_filter(stmt, user.id)
     row = (await db.execute(stmt)).one()
     return ProcessingStats(
         needs_ocr=int(row.needs_ocr),
@@ -422,16 +419,16 @@ async def list_attachments(
 async def _resolve_pdf(
     db: AsyncSession, user: User, attachment_id: uuid.UUID
 ) -> Attachment:
-    """Auth + content-type gate shared by both manual triggers."""
+    """Auth + content-type gate shared by the processing mutation routes."""
     att = await db.get(Attachment, attachment_id)
     if att is None or att.uploaded_at is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Attachment not found")
     item = await db.get(Item, att.item_id)
-    if item is None:
+    if item is None or item.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Attachment not found")
     space = await db.get(Space, item.space_id)
-    # Both callers of this helper trigger work (OCR, outline), so editor
-    # rather than viewer.
+    # All callers of this helper trigger or alter work (OCR, outline,
+    # restore, cancel), so editor rather than viewer.
     await require_space_role(
         db, space, user.id, SPACE_ROLE_EDITOR, label="Attachment not found"
     )
