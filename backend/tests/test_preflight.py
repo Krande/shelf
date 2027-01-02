@@ -8,6 +8,7 @@ misconfigured.
 """
 
 import asyncio
+import time
 from typing import Any
 
 import httpx
@@ -603,3 +604,121 @@ def test_without_migration_scripts_only_presence_is_checked(
         assert "no migration scripts" in preflight.schema_verdict("0001_initial")
     finally:
         preflight._migration_history.cache_clear()
+
+
+# ── Readiness timeout ────────────────────────────────────────────────────────
+
+
+async def test_readiness_times_out_when_database_hangs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hung database check must fail readiness promptly with 503 instead of
+    stalling /readyz indefinitely."""
+    from shelf.main import app
+
+    async def hang() -> str:
+        await asyncio.sleep(60)
+        return "ok"
+
+    async def ok() -> str:
+        return "ok"
+
+    monkeypatch.setattr(preflight, "READINESS_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(
+        preflight,
+        "READINESS_CHECKS",
+        (("database", hang), ("object-store", ok)),
+    )
+
+    t0 = time.monotonic()
+    with pytest.raises(preflight.PreflightError) as err:
+        await asyncio.wait_for(preflight.run_readiness_checks(), timeout=0.5)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    assert "database" in str(err.value)
+    assert "timed out" in str(err.value)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        t0 = time.monotonic()
+        resp = await asyncio.wait_for(c.get("/readyz"), timeout=0.5)
+        elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    assert resp.status_code == 503
+    body = resp.json()
+    assert body["status"] == "unready"
+    assert "database" in body["detail"]
+    assert "timed out" in body["detail"]
+
+
+async def test_readiness_timeout_bounds_all_checks_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The readiness deadline covers all checks together rather than granting a
+    separate full timeout to each dependency."""
+
+    async def slow_database() -> str:
+        await asyncio.sleep(0.06)
+        return "ok"
+
+    async def hung_store() -> str:
+        await asyncio.sleep(60)
+        return "ok"
+
+    monkeypatch.setattr(preflight, "READINESS_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(
+        preflight,
+        "READINESS_CHECKS",
+        (("database", slow_database), ("object-store", hung_store)),
+    )
+
+    t0 = time.monotonic()
+    with pytest.raises(preflight.PreflightError) as err:
+        await asyncio.wait_for(preflight.run_readiness_checks(), timeout=0.5)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    assert "object-store" in str(err.value)
+    assert "timed out" in str(err.value)
+
+    # Even when every individual check finishes faster than the overall
+    # budget, their combined runtime must still hit the shared deadline.
+    async def medium_check() -> str:
+        await asyncio.sleep(0.12)
+        return "ok"
+
+    monkeypatch.setattr(
+        preflight,
+        "READINESS_CHECKS",
+        (("database", medium_check), ("object-store", medium_check)),
+    )
+    with pytest.raises(preflight.PreflightError) as combined_err:
+        await asyncio.wait_for(preflight.run_readiness_checks(timeout=0.2), timeout=0.5)
+    assert "object-store" in str(combined_err.value)
+    assert "timed out" in str(combined_err.value)
+
+
+async def test_readiness_preserves_inner_timeout_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A TimeoutError raised by a check before the overall deadline expires
+    must be reported with the check's own message, not as an overall timeout."""
+
+    async def db_timeout() -> str:
+        raise TimeoutError("db connect timeout")
+
+    async def ok() -> str:
+        return "ok"
+
+    monkeypatch.setattr(preflight, "READINESS_TIMEOUT_SECONDS", 5.0)
+    monkeypatch.setattr(
+        preflight,
+        "READINESS_CHECKS",
+        (("database", db_timeout), ("object-store", ok)),
+    )
+
+    with pytest.raises(preflight.PreflightError) as err:
+        await preflight.run_readiness_checks()
+    message = str(err.value)
+    assert "database" in message
+    assert "db connect timeout" in message
+    assert "timed out after" not in message

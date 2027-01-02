@@ -35,6 +35,8 @@ people who wrote them, under the visibility they chose (see
 not even be in is not a copy, it's a disclosure.
 """
 
+import asyncio
+import contextlib
 import logging
 import uuid
 from typing import Annotated
@@ -42,6 +44,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy import inspect, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth.deps import get_current_user
@@ -50,7 +53,7 @@ from ..auth.spaces import (
     SPACE_ROLE_VIEWER,
     require_space_role,
 )
-from ..db import get_session
+from ..db import get_session, session_factory
 from ..models import (
     Attachment,
     AttachmentDerivation,
@@ -149,46 +152,67 @@ async def copy_item(
     )
     db.add(copy)
     await db.flush()
+    copy_id = copy.id
 
     if payload.target_collection_id is not None:
         await _file_under(
             db,
-            copy_id=copy.id,
+            copy_id=copy_id,
             collection_id=payload.target_collection_id,
             target_space_id=target.id,
         )
 
     await _copy_tags(db, source_id=source.id, copy=copy, target_space_id=target.id)
-    linked = await _copy_standard_link(db, source_id=source.id, copy_id=copy.id)
+    linked = await _copy_standard_link(db, source_id=source.id, copy_id=copy_id)
 
     copied = 0
     jobs: list[queue.Job] = []
-    if payload.include_attachments:
-        copied, jobs = await _copy_attachments(
-            db, source_id=source.id, copy=copy, target_space_id=target.id, user=user
-        )
+    written_keys: list[str] = []
+    committing = False
+    try:
+        if payload.include_attachments:
+            copied, jobs = await _copy_attachments(
+                db,
+                source_id=source.id,
+                copy=copy,
+                target_space_id=target.id,
+                user=user,
+                written_keys=written_keys,
+            )
 
-    # Logged against the copy, where the write landed; the source is in
-    # the details so the trail leads back to it.
-    record(
-        db,
-        user,
-        AuditAction.item_copy,
-        space_id=target.id,
-        target_type="item",
-        target_id=copy.id,
-        label=item_label(copy),
-        details={
-            "from_item": str(source.id),
-            "from_space": source_space.slug if source_space else None,
-            "to_space": target.slug,
-            "attachments": copied,
-        },
-    )
-    await db.commit()
+        # Logged against the copy, where the write landed; the source is in
+        # the details so the trail leads back to it.
+        record(
+            db,
+            user,
+            AuditAction.item_copy,
+            space_id=target.id,
+            target_type="item",
+            target_id=copy_id,
+            label=item_label(copy),
+            details={
+                "from_item": str(source.id),
+                "from_space": source_space.slug if source_space else None,
+                "to_space": target.slug,
+                "attachments": copied,
+            },
+        )
+        await db.flush()
+        committing = True
+        await db.commit()
+    except BaseException as exc:
+        if written_keys and (
+            not committing
+            or isinstance(exc, IntegrityError)
+            or await _copy_not_committed(copy_id)
+        ):
+            await _discard_copied_objects(written_keys)
+        with contextlib.suppress(Exception):
+            await db.rollback()
+        raise
     await queue.dispatch(jobs)
     return CopyItemResponse(
-        item_id=str(copy.id),
+        item_id=str(copy_id),
         space_id=str(target.id),
         space_slug=target.slug,
         attachments_copied=copied,
@@ -199,6 +223,37 @@ async def copy_item(
         ),
         linked_to_standard=linked,
     )
+
+
+async def _discard_copied_objects(keys: list[str]) -> None:
+    """Delete objects written during a copy that did not commit."""
+    try:
+        await asyncio.wait_for(
+            storage.delete_objects(keys), storage.LOOKUP_TIMEOUT_SECONDS
+        )
+    except TimeoutError:
+        log.warning(
+            "copy_item: timed out discarding %d copied object(s)", len(keys)
+        )
+
+
+async def _copy_not_committed(item_id: uuid.UUID) -> bool:
+    """Return True only when a fresh DB read confirms the copy did not commit.
+
+    Returns False on any lookup error so an uncertain commit outcome never
+    deletes objects belonging to a surviving committed item.
+    """
+    try:
+        async with asyncio.timeout(storage.LOOKUP_TIMEOUT_SECONDS):
+            async with session_factory() as check_db:
+                return await check_db.get(Item, item_id) is None
+    except Exception as exc:
+        log.warning(
+            "copy_item: could not verify whether item %s committed: %s",
+            item_id,
+            exc,
+        )
+        return False
 
 
 async def _file_under(
@@ -302,6 +357,7 @@ async def _copy_attachments(
     copy: Item,
     target_space_id: uuid.UUID,
     user: User,
+    written_keys: list[str],
 ) -> tuple[int, list[queue.Job]]:
     """Duplicate each attachment row and its objects in the bucket.
 
@@ -315,10 +371,10 @@ async def _copy_attachments(
 
     A failure aborts the whole copy with a 502: half an item — metadata
     present, the PDF that is the actual content missing — is worse than
-    none, and the caller can retry. Objects already written in this pass
-    are left behind as orphans; `cleanup-orphans` doesn't reach them
-    because no row points at them, which is a known and small cost
-    against the alternative of deleting bytes during error handling.
+    none, and the caller can retry. Every destination key attempted in
+    this pass is recorded in ``written_keys`` so the caller can delete
+    already-copied objects if the copy fails, is cancelled, or fails to
+    commit.
 
     Rows still pending an upload are copied as rows only. There is
     nothing in the bucket to copy yet, and dropping them would lose the
@@ -361,9 +417,9 @@ async def _copy_attachments(
 
         if att.uploaded_at is not None:
             await _copy_blob(
-                db, att.filename, att.storage_key, new_att.storage_key
+                att.filename, att.storage_key, new_att.storage_key, written_keys
             )
-            jobs += await _copy_processing(db, att, new_att)
+            jobs += await _copy_processing(db, att, new_att, written_keys)
             copied += 1
 
         # Page text, so ?scope=fulltext and the reader's per-page snippets
@@ -389,25 +445,32 @@ async def _copy_attachments(
 
 
 async def _copy_blob(
-    db: AsyncSession, filename: str, src_key: str, dst_key: str
+    filename: str, src_key: str, dst_key: str, written_keys: list[str]
 ) -> None:
     """Copy one object; a failure drops the whole copy and answers 502."""
+    written_keys.append(dst_key)
     try:
         await storage.copy_object(src_key, dst_key)
     except Exception as e:
-        await db.rollback()
-        raise _copy_failed(filename, e) from e
+        log.warning(
+            "copy_item: failed copying %s -> %s (%s): %s",
+            src_key,
+            dst_key,
+            filename,
+            e,
+        )
+        raise _copy_failed(filename) from e
 
 
-def _copy_failed(filename: str, e: Exception) -> HTTPException:
+def _copy_failed(filename: str) -> HTTPException:
     return HTTPException(
         status.HTTP_502_BAD_GATEWAY,
-        f"Could not copy {filename!r} in the object store: {e}",
+        f"Could not copy {filename!r} in the object store",
     )
 
 
 async def _copy_original(
-    db: AsyncSession, att: Attachment, new_att: Attachment
+    att: Attachment, new_att: Attachment, written_keys: list[str]
 ) -> bool:
     """Copy the preserved original; False when storage doesn't have it.
 
@@ -418,14 +481,21 @@ async def _copy_original(
     try:
         size = await storage.stored_size(key)
     except storage.StorageUnavailableError as e:
-        await db.rollback()
-        raise _copy_failed(filename, e) from e
+        log.warning(
+            "copy_item: failed checking original %s (%s): %s",
+            key,
+            filename,
+            e,
+        )
+        raise _copy_failed(filename) from e
     if size is None:
         log.warning(
             "copying attachment %s without its original: %s is missing", att.id, key
         )
         return False
-    await _copy_blob(db, filename, key, storage.original_key(new_att.storage_key))
+    await _copy_blob(
+        filename, key, storage.original_key(new_att.storage_key), written_keys
+    )
     return True
 
 
@@ -437,7 +507,10 @@ _IN_FLIGHT = ("queued", "running")
 
 
 async def _copy_processing(
-    db: AsyncSession, att: Attachment, new_att: Attachment
+    db: AsyncSession,
+    att: Attachment,
+    new_att: Attachment,
+    written_keys: list[str],
 ) -> list[queue.Job]:
     """Bring what the workers made of ``att`` over to ``new_att``.
 
@@ -469,7 +542,7 @@ async def _copy_processing(
     new_keys = {att.storage_key: new_att.storage_key}
     for r in renderings:
         key = storage.derived_key(new_att.storage_key, r.kind)
-        await _copy_blob(db, att.filename, r.storage_key, key)
+        await _copy_blob(att.filename, r.storage_key, key, written_keys)
         new_keys[r.storage_key] = key
         db.add(
             AttachmentDerivation(
@@ -487,7 +560,7 @@ async def _copy_processing(
     has_original = (
         proc is not None
         and proc.original_preserved_at is not None
-        and await _copy_original(db, att, new_att)
+        and await _copy_original(att, new_att, written_keys)
     )
 
     # Unset columns are left out: an explicit None in a JSONB column is

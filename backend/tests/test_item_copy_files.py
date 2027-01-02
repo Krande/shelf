@@ -1,6 +1,7 @@
 """What the workers made of a file comes along when its item is copied,
 and what they are still doing is queued again for the copy."""
 
+import asyncio
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -562,3 +563,182 @@ async def test_no_job_is_sent_when_the_commit_fails(
             )
     await _assert_nothing_copied(client)
     assert sent == []
+
+
+async def _stored_keys() -> set[str]:
+    return {
+        meta["path"]
+        for meta in await obstore.list(storage.get_store()).collect_async()
+    }
+
+
+async def test_mid_copy_storage_failure_cleans_up_objects_and_hides_raw_error(
+    client: AsyncClient,
+    item_id: str,
+    sent: list[tuple[str, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _file(client, item_id, "first.pdf", PDF, status="pending")
+    await _file(
+        client,
+        item_id,
+        "a.docx",
+        DOCX,
+        status="pending",
+        proc={"convert_status": "done"},
+        made=("convert",),
+    )
+    before = await _stored_keys()
+    real = storage.copy_object
+
+    async def failing(src: str, dst: str) -> None:
+        if "/derived/" in src:
+            raise OSError("internal-endpoint.s3.local: refused")
+        await real(src, dst)
+
+    monkeypatch.setattr(storage, "copy_object", failing)
+    r = await client.post(f"/api/items/{item_id}/copy", json={"target_slug": "target"})
+    assert r.status_code == 502, r.text
+    detail = r.json()["detail"]
+    assert "a.docx" in detail
+    assert "internal-endpoint.s3.local" not in detail
+    assert "refused" not in detail
+    await _assert_nothing_copied(client)
+    assert sent == []
+    assert await _stored_keys() == before
+
+
+@pytest.mark.parametrize("failing", ["head_object", "copy_object"])
+async def test_original_copy_failure_cleans_up_objects_and_hides_raw_error(
+    client: AsyncClient,
+    item_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+) -> None:
+    key = await _scan_with_lost_original(client, item_id)
+    await obstore.put_async(storage.get_store(), key, b"first")
+    before = await _stored_keys()
+    real = getattr(storage, failing)
+
+    async def fail(src: str, *rest: str) -> Any:
+        if src == key:
+            raise GenericError("https://internal-s3.local:3900/bucket: secret-detail")
+        return await real(src, *rest)
+
+    monkeypatch.setattr(storage, failing, fail)
+    r = await client.post(f"/api/items/{item_id}/copy", json={"target_slug": "target"})
+    assert r.status_code == 502, r.text
+    detail = r.json()["detail"]
+    assert "scan.pdf" in detail
+    assert "internal-s3.local" not in detail
+    assert "secret-detail" not in detail
+    await _assert_nothing_copied(client)
+    assert await _stored_keys() == before
+
+
+async def test_commit_failure_discards_only_uncommitted_objects(
+    client: AsyncClient,
+    item_id: str,
+    sent: list[tuple[str, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _file(client, item_id, "a.pdf", PDF, status="pending")
+    before = await _stored_keys()
+
+    async def failing_commit(self: AsyncSession) -> None:
+        raise RuntimeError("commit failed")
+
+    with monkeypatch.context() as m:
+        m.setattr(AsyncSession, "commit", failing_commit)
+        with pytest.raises(RuntimeError, match="commit failed"):
+            await client.post(
+                f"/api/items/{item_id}/copy", json={"target_slug": "target"}
+            )
+    await _assert_nothing_copied(client)
+    assert sent == []
+    assert await _stored_keys() == before
+
+    # If the commit actually landed before raising (e.g. dropped ack), the
+    # surviving item's copied objects must be kept rather than deleted.
+    real_commit = AsyncSession.commit
+
+    async def commit_then_fail(self: AsyncSession) -> None:
+        await real_commit(self)
+        raise RuntimeError("connection lost after commit")
+
+    with monkeypatch.context() as m:
+        m.setattr(AsyncSession, "commit", commit_then_fail)
+        with pytest.raises(RuntimeError, match="connection lost after commit"):
+            await client.post(
+                f"/api/items/{item_id}/copy", json={"target_slug": "target"}
+            )
+    listed = (await client.get("/api/spaces/target/items")).json()["items"]
+    assert len(listed) == 1
+    [copied_att] = (
+        await client.get(f"/api/items/{listed[0]['id']}/attachments")
+    ).json()
+    async with session_factory() as db:
+        row = await db.get(Attachment, uuid.UUID(copied_att["id"]))
+        assert row is not None
+        assert row.storage_key in await _stored_keys()
+        assert await _body(row.storage_key) == b"live"
+
+
+async def test_request_cancellation_mid_copy_cleans_up_objects(
+    client: AsyncClient,
+    item_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _file(client, item_id, "first.pdf", PDF, status="pending")
+    await _file(client, item_id, "second.pdf", PDF, status="pending")
+    before = await _stored_keys()
+    real = storage.copy_object
+    calls = 0
+
+    async def cancel_second(src: str, dst: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise asyncio.CancelledError()
+        await real(src, dst)
+
+    monkeypatch.setattr(storage, "copy_object", cancel_second)
+    with pytest.raises(asyncio.CancelledError):
+        await client.post(f"/api/items/{item_id}/copy", json={"target_slug": "target"})
+    await _assert_nothing_copied(client)
+    assert await _stored_keys() == before
+
+
+async def test_broken_db_rollback_still_cleans_up_objects_and_preserves_502(
+    client: AsyncClient,
+    item_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _file(client, item_id, "first.pdf", PDF, status="pending")
+    await _file(client, item_id, "second.pdf", PDF, status="pending")
+    before = await _stored_keys()
+    real = storage.copy_object
+    calls = 0
+
+    async def fail_second(src: str, dst: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("s3.internal: connection reset")
+        await real(src, dst)
+
+    async def broken_rollback(self: AsyncSession) -> None:
+        raise RuntimeError("database connection already closed")
+
+    with monkeypatch.context() as m:
+        m.setattr(storage, "copy_object", fail_second)
+        m.setattr(AsyncSession, "rollback", broken_rollback)
+        r = await client.post(
+            f"/api/items/{item_id}/copy", json={"target_slug": "target"}
+        )
+    assert r.status_code == 502, r.text
+    detail = r.json()["detail"]
+    assert "second.pdf" in detail
+    assert "s3.internal" not in detail
+    await _assert_nothing_copied(client)
+    assert await _stored_keys() == before
