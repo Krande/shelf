@@ -276,3 +276,200 @@ async def test_processing_list_filter_needs_ocr(
     assert r.status_code == 200, r.text
     rows = r.json()
     assert [row["id"] for row in rows] == [a1["id"]]
+
+
+async def test_processing_mutations_reject_trashed_item_and_accept_after_restore(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All five processing mutation endpoints return 404 for an attachment on a
+    soft-deleted item without publishing jobs or mutating processing state, and
+    work again once the item is restored."""
+    from datetime import UTC, datetime
+
+    import obstore
+    from sqlalchemy import select
+
+    from shelf.api import processing as proc_api
+    from shelf.db import session_factory
+    from shelf.models import Attachment, AttachmentDerivation, AttachmentProcessing
+
+    published: list[tuple[str, uuid.UUID]] = []
+
+    for job_kind in ("ocr", "ocr_gpu", "outline", "extract"):
+        async def _capture(
+            aid: uuid.UUID, *, _kind: str = job_kind
+        ) -> bool:
+            published.append((_kind, aid))
+            return True
+
+        monkeypatch.setattr(proc_api.queue, f"publish_{job_kind}", _capture)
+
+    slug = await _login(client)
+    att = await _make_pdf_attachment(client, slug)
+    att_id = uuid.UUID(att["id"])
+    item_id = att["item_id"]
+
+    # Seed running OCR + outline statuses, a removable derivation row, and a
+    # legacy .original object so cancel and restore_original would otherwise
+    # both perform visible mutations.
+    async with session_factory() as db:
+        att_row = await db.get(Attachment, att_id)
+        assert att_row is not None
+        derived_storage_key = storage.derived_key(att_row.storage_key, "ocr")
+        original_storage_key = storage.original_key(att_row.storage_key)
+
+        now = datetime.now(UTC)
+        db.add(
+            AttachmentProcessing(
+                attachment_id=att_id,
+                assessed_at=now,
+                page_count=1,
+                ocr_status="running",
+                outline_status="running",
+            )
+        )
+        db.add(
+            AttachmentDerivation(
+                attachment_id=att_id,
+                kind="ocr",
+                storage_key=derived_storage_key,
+                parent_storage_key=att_row.storage_key,
+                engine="test-ocr",
+            )
+        )
+        await db.commit()
+
+    store = storage.get_store()
+    await obstore.put_async(store, derived_storage_key, b"%PDF-1.4 derived")
+    await obstore.put_async(store, original_storage_key, b"%PDF-1.4 original")
+
+    # Soft-delete the parent item.
+    r = await client.delete(f"/api/items/{item_id}")
+    assert r.status_code == 204, r.text
+    published.clear()
+
+    # Every processing mutation endpoint must reject the attachment with 404.
+    for path, body in (
+        (f"/api/attachments/{att_id}/processing/ocr", None),
+        (f"/api/attachments/{att_id}/processing/ocr_gpu", None),
+        (f"/api/attachments/{att_id}/processing/outline", None),
+        (f"/api/attachments/{att_id}/processing/restore_original", None),
+        (f"/api/attachments/{att_id}/processing/cancel", {"job": "ocr"}),
+        (f"/api/attachments/{att_id}/processing/cancel", {"job": "outline"}),
+    ):
+        resp = await client.post(path, json=body)
+        assert resp.status_code == 404, f"{path} ({body}) -> {resp.status_code}: {resp.text}"
+        assert resp.json()["detail"] == "Attachment not found"
+
+    assert published == []
+    async with session_factory() as db:
+        proc = await db.get(AttachmentProcessing, att_id)
+        assert proc is not None
+        assert proc.ocr_status == "running"
+        assert proc.outline_status == "running"
+        derivations = (
+            await db.execute(
+                select(AttachmentDerivation).where(
+                    AttachmentDerivation.attachment_id == att_id
+                )
+            )
+        ).scalars().all()
+        assert len(derivations) == 1
+
+    # Restoring the item makes the processing mutation routes accept it again.
+    r = await client.post(f"/api/items/{item_id}/restore")
+    assert r.status_code == 200, r.text
+
+    r = await client.post(
+        f"/api/attachments/{att_id}/processing/cancel", json={"job": "ocr"}
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["cancelled"] is True
+
+    r = await client.post(f"/api/attachments/{att_id}/processing/ocr")
+    assert r.status_code == 200, r.text
+    assert published == [("ocr", att_id)]
+
+
+async def test_processing_stats_and_list_exclude_trashed_items(
+    client: AsyncClient,
+) -> None:
+    """Trashed items are excluded from both processing stats and listings,
+    and reappear in both once restored from trash."""
+    from datetime import UTC, datetime
+
+    from shelf.db import session_factory
+    from shelf.models import AttachmentProcessing
+
+    slug = await _login(client)
+    att = await _make_pdf_attachment(client, slug)
+    att_id = uuid.UUID(att["id"])
+    item_id = att["item_id"]
+
+    async with session_factory() as db:
+        db.add(
+            AttachmentProcessing(
+                attachment_id=att_id,
+                assessed_at=datetime.now(UTC),
+                page_count=1,
+                needs_ocr=True,
+                needs_outline=False,
+                ocr_status="running",
+                outline_status="untouched",
+            )
+        )
+        await db.commit()
+
+    # Before trashing: included in stats and across matching listing buckets.
+    r = await client.get("/api/me/processing/stats")
+    assert r.status_code == 200, r.text
+    s = r.json()
+    assert s["total_pdfs"] == 1
+    assert s["assessed"] == 1
+    assert s["needs_ocr"] == 1
+    assert s["ocr_running"] == 1
+
+    for bucket in ("all", "needs_ocr", "ocr_running"):
+        r = await client.get(
+            "/api/me/processing/attachments", params={"bucket": bucket}
+        )
+        assert r.status_code == 200, r.text
+        assert [row["id"] for row in r.json()] == [att["id"]]
+
+    # Soft-delete the parent item: excluded from stats and all listing buckets.
+    r = await client.delete(f"/api/items/{item_id}")
+    assert r.status_code == 204, r.text
+
+    r = await client.get("/api/me/processing/stats")
+    assert r.status_code == 200, r.text
+    s = r.json()
+    assert s["total_pdfs"] == 0
+    assert s["assessed"] == 0
+    assert s["needs_ocr"] == 0
+    assert s["ocr_running"] == 0
+
+    for bucket in ("all", "needs_ocr", "ocr_running"):
+        r = await client.get(
+            "/api/me/processing/attachments", params={"bucket": bucket}
+        )
+        assert r.status_code == 200, r.text
+        assert r.json() == []
+
+    # Restore from trash: reappears in stats and listing buckets.
+    r = await client.post(f"/api/items/{item_id}/restore")
+    assert r.status_code == 200, r.text
+
+    r = await client.get("/api/me/processing/stats")
+    assert r.status_code == 200, r.text
+    s = r.json()
+    assert s["total_pdfs"] == 1
+    assert s["assessed"] == 1
+    assert s["needs_ocr"] == 1
+    assert s["ocr_running"] == 1
+
+    for bucket in ("all", "needs_ocr", "ocr_running"):
+        r = await client.get(
+            "/api/me/processing/attachments", params={"bucket": bucket}
+        )
+        assert r.status_code == 200, r.text
+        assert [row["id"] for row in r.json()] == [att["id"]]

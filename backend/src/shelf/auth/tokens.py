@@ -13,12 +13,13 @@ subset of the user's collections.
 import hashlib
 import secrets
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, NamedTuple
 
 from fastapi import Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 from starlette.requests import Request
 
 from ..db import get_session
@@ -28,6 +29,7 @@ _PLAINTEXT_PREFIX = "shelf_"
 _PLAINTEXT_RAND_HEX = 48
 _PLAINTEXT_LEN = len(_PLAINTEXT_PREFIX) + _PLAINTEXT_RAND_HEX  # 54
 _DISPLAY_PREFIX_LEN = 12
+LAST_USED_TOUCH_INTERVAL = timedelta(seconds=60)
 
 
 class MintedToken(NamedTuple):
@@ -90,12 +92,27 @@ async def _resolve_bearer(
         # than 500.
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
 
-    # Best-effort touch — we accept the cost of a write per request
-    # because fleet-wide token activity is the only signal a user has
-    # to spot a leaked token. Switch to an async background task if
-    # this ever shows up in latency budgets.
-    token.last_used_at = now
-    await db.commit()
+    # Throttle last_used_at writes so repeated bearer requests within
+    # LAST_USED_TOUCH_INTERVAL perform zero UPDATEs or commits and do not
+    # serialize on the api_tokens row lock. A conditional UPDATE avoids
+    # redundant rewrites when concurrent requests cross the interval together,
+    # and set_committed_value keeps db.dirty clean for downstream write routes.
+    cutoff = now - LAST_USED_TOUCH_INTERVAL
+    if token.last_used_at is None or token.last_used_at <= cutoff:
+        await db.execute(
+            update(ApiToken)
+            .where(
+                ApiToken.id == token.id,
+                or_(
+                    ApiToken.last_used_at.is_(None),
+                    ApiToken.last_used_at <= cutoff,
+                ),
+            )
+            .values(last_used_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        set_committed_value(token, "last_used_at", now)
 
     return TokenAuth(user=user, token=token)
 
