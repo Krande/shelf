@@ -34,6 +34,7 @@ from ..auth.deps import get_current_user
 from ..auth.spaces import (
     SPACE_ROLE_OWNER,
     SPACE_ROLE_VIEWER,
+    effective_role,
     readable_space_ids,
     require_space_role,
 )
@@ -127,9 +128,13 @@ async def subscribe(
             status.HTTP_400_BAD_REQUEST, "A space cannot inherit itself"
         )
     if not parent.subscribable:
-        # 403 rather than 404: the caller found the space by slug, so
-        # hiding it now would only be confusing. What they can't do is
-        # subscribe to it.
+        # Only callers who can already read the space may learn that it
+        # exists and is closed to subscriptions; everyone else sees the same
+        # 404 as for a missing slug so private space names are never leaked.
+        if (await effective_role(db, parent, user.id))[0] is None:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND, "No such space to inherit"
+            )
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
             f"{parent.name!r} is not open for other spaces to inherit. Its "

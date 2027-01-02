@@ -57,14 +57,14 @@ async def _attach(
     content_type: str = "text/csv",
     *,
     complete: bool = True,
-) -> None:
+) -> str:
     r = await client.post(
         f"/api/items/{item_id}/attachments",
         json={"filename": filename, "content_type": content_type},
     )
     assert r.status_code == 201, r.text
+    att = str(r.json()["attachment"]["id"])
     if complete:
-        att = r.json()["attachment"]["id"]
         # What the browser's PUT to the presigned URL leaves behind.
         async with session_factory() as db:
             row = await db.get(Attachment, uuid.UUID(att))
@@ -72,6 +72,16 @@ async def _attach(
             await put_async(storage.get_store(), row.storage_key, b"%PDF-1.4")
         r = await client.post(f"/api/attachments/{att}/complete")
         assert r.status_code == 200, r.text
+    return att
+
+
+async def _set_stored_filename(attachment_id: str, filename: str) -> None:
+    """Seed a pre-existing database row with a filename containing control characters."""
+    async with session_factory() as db:
+        row = await db.get(Attachment, uuid.UUID(attachment_id))
+        assert row is not None
+        row.filename = filename
+        await db.commit()
 
 
 async def _summary(client: AsyncClient, slug: str) -> dict[str, Any]:
@@ -153,7 +163,8 @@ async def test_a_line_break_in_a_name_cannot_fake_a_line(
     item = await _item(client, slug, "Al\r\npha\u2028Fake: one.csv")
     untitled = await _item(client, slug, None)
     await _attach(client, item, "a.pdf", "application/pdf")
-    await _attach(client, item, "v\nFake: two\u0085.csv")
+    bad_csv = await _attach(client, item, "legacy.csv")
+    await _set_stored_filename(bad_csv, "v\nFake: two\u0085.csv")
     await _attach(client, untitled, "w.csv")
     zf = zipfile.ZipFile(io.BytesIO((await _download(client, slug)).content))
     listed = zf.read(LEFT_OUT).decode().split("\n\n", 1)[1].splitlines()
@@ -167,7 +178,8 @@ async def test_a_line_break_cannot_fake_a_missing_file_either(
     client: AsyncClient, slug: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     item = await _item(client, slug, "Alpha")
-    await _attach(client, item, "gone\nfake.pdf", "application/pdf")
+    bad_pdf = await _attach(client, item, "gone.pdf", "application/pdf")
+    await _set_stored_filename(bad_pdf, "gone\nfake.pdf")
 
     async def unreadable(key: str) -> bytes:
         raise FileNotFoundError(key)

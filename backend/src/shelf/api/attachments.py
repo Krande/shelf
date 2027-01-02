@@ -20,12 +20,11 @@ import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Annotated, Literal
-from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,6 +47,7 @@ from ..models import (
 )
 from ..services import conversion, resolve, storage, uploads
 from ..services.audit import AuditAction, record, record_read
+from ..services.filenames import content_disposition, validate_filename
 from ..services.storage import attachment_storage_key
 from .items import user_names
 
@@ -60,6 +60,11 @@ class AttachmentRegister(BaseModel):
     filename: str
     content_type: str
     size_bytes: int | None = None
+
+    @field_validator("filename")
+    @classmethod
+    def _validate_filename(cls, value: str) -> str:
+        return validate_filename(value)
 
 
 PdfStatus = Literal["native", "converted", "converting", "failed"]
@@ -538,17 +543,39 @@ async def stream_attachment(
     presigned = await storage.presign_download_internal(storage_key)
 
     client = httpx.AsyncClient(follow_redirects=True, timeout=60.0)
-    req = client.build_request("GET", presigned)
-    upstream = await client.send(req, stream=True)
-    if upstream.status_code != 200:
-        await upstream.aclose()
-        await client.aclose()
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY, "Failed to fetch from storage"
-        )
-    # Logged once storage has answered, so a failed fetch isn't recorded
-    # as a file that left.
+    upstream: httpx.Response | None = None
+    handoff = False
     try:
+        req = client.build_request("GET", presigned)
+        try:
+            upstream = await client.send(req, stream=True)
+        except (httpx.TimeoutException, httpx.ConnectError) as exc:
+            log.warning(
+                "Storage unreachable while streaming attachment %s: %s",
+                att.id,
+                exc,
+            )
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Storage temporarily unavailable",
+            ) from exc
+        except httpx.HTTPError as exc:
+            log.warning(
+                "Storage HTTP error while streaming attachment %s: %s",
+                att.id,
+                exc,
+            )
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, "Failed to fetch from storage"
+            ) from exc
+
+        if upstream.status_code != 200:
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY, "Failed to fetch from storage"
+            )
+
+        # Logged once storage has answered, so a failed fetch isn't recorded
+        # as a file that left.
         await record_read(
             db,
             user,
@@ -559,42 +586,47 @@ async def stream_attachment(
             label=att.filename,
             details=_read_details(item, version),
         )
-    except BaseException:
-        await upstream.aclose()
-        await client.aclose()
-        raise
 
-    async def body() -> AsyncIterator[bytes]:
-        try:
-            async for chunk in upstream.aiter_bytes():
-                yield chunk
-        finally:
-            await upstream.aclose()
-            await client.aclose()
+        # RFC 6266: filename* with UTF-8 percent-encoding covers non-ASCII
+        # filenames; filename= gives a safe ASCII fallback for old clients.
+        filename, media_type = att.filename, att.content_type
+        if storage_key != att.storage_key and not conversion.is_pdf(
+            att.content_type, att.filename
+        ):
+            # A converted upload's rendering: same name, as the PDF it is.
+            stem = filename.rsplit(".", 1)[0] if "." in filename else filename
+            filename, media_type = f"{stem}.pdf", conversion.PDF_CONTENT_TYPE
+        headers = {"Content-Disposition": content_disposition(filename)}
+        content_length = upstream.headers.get("content-length")
+        if content_length:
+            headers["Content-Length"] = content_length
 
-    # RFC 6266: filename* with UTF-8 percent-encoding covers non-ASCII
-    # filenames; filename= gives a safe ASCII fallback for old clients.
-    filename, media_type = att.filename, att.content_type
-    if storage_key != att.storage_key and not conversion.is_pdf(
-        att.content_type, att.filename
-    ):
-        # A converted upload's rendering: same name, as the PDF it is.
-        stem = filename.rsplit(".", 1)[0] if "." in filename else filename
-        filename, media_type = f"{stem}.pdf", conversion.PDF_CONTENT_TYPE
-    ascii_name = filename.encode("ascii", "replace").decode("ascii")
-    disposition = (
-        f'attachment; filename="{ascii_name}"; '
-        f"filename*=UTF-8''{quote(filename)}"
-    )
-    headers = {"Content-Disposition": disposition}
-    content_length = upstream.headers.get("content-length")
-    if content_length:
-        headers["Content-Length"] = content_length
-    return StreamingResponse(
-        body(),
-        media_type=media_type or "application/octet-stream",
-        headers=headers,
-    )
+        stream_upstream = upstream
+
+        async def body() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in stream_upstream.aiter_bytes():
+                    yield chunk
+            finally:
+                try:
+                    await stream_upstream.aclose()
+                finally:
+                    await client.aclose()
+
+        response = StreamingResponse(
+            body(),
+            media_type=media_type or "application/octet-stream",
+            headers=headers,
+        )
+        handoff = True
+        return response
+    finally:
+        if not handoff:
+            try:
+                if upstream is not None:
+                    await upstream.aclose()
+            finally:
+                await client.aclose()
 
 
 @router.get(

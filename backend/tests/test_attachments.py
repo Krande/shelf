@@ -214,3 +214,322 @@ async def test_other_user_cannot_see_attachment(
     assert r.status_code == 404
     r = await client.delete(f"/api/attachments/{att['id']}")
     assert r.status_code == 404
+
+
+async def test_register_attachment_validates_filename(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fake_presign_upload(key: str, **_: object) -> str:
+        return f"https://memory/upload/{key}?sig=stub"
+
+    monkeypatch.setattr(storage, "presign_upload", fake_presign_upload)
+
+    slug = await _login(client)
+    item = (
+        await client.post(
+            f"/api/spaces/{slug}/items",
+            json={"item_type": "document", "data": {"title": "T"}},
+        )
+    ).json()
+
+    invalid_names = [
+        "",
+        "   ",
+        "a\r\nX-Evil: 1.pdf",
+        "trailing.pdf\r\n",
+        "a\x00.pdf",
+        "a\t.pdf",
+        "a\x7f.pdf",
+        "../a.pdf",
+        "dir/a.pdf",
+        "dir\\a.pdf",
+        ".",
+        "..",
+        "a" * 256,
+    ]
+    for bad in invalid_names:
+        r = await client.post(
+            f"/api/items/{item['id']}/attachments",
+            json={"filename": bad, "content_type": "application/pdf"},
+        )
+        assert r.status_code == 422, f"Expected 422 for {bad!r}, got {r.status_code}: {r.text}"
+
+    valid_names = [
+        "report.pdf",
+        "Årsrapport 2026 (v1).pdf",
+        "x",
+        "a" * 255,
+    ]
+    for good in valid_names:
+        r = await client.post(
+            f"/api/items/{item['id']}/attachments",
+            json={"filename": good, "content_type": "application/pdf"},
+        )
+        assert r.status_code == 201, f"Expected 201 for {good!r}, got {r.status_code}: {r.text}"
+        assert r.json()["attachment"]["filename"] == good
+
+
+async def test_stream_attachment_sanitises_legacy_content_disposition(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import uuid
+
+    import httpx
+    from sqlalchemy import update
+
+    from shelf.api import attachments as attachments_api
+    from shelf.db import engine as db_engine
+    from shelf.models import Attachment
+
+    async def fake_presign_upload(key: str, **_: object) -> str:
+        return f"https://memory/upload/{key}?sig=stub"
+
+    async def fake_presign_download_internal(key: str, **_: object) -> str:
+        return f"https://storage.internal/{key}"
+
+    monkeypatch.setattr(storage, "presign_upload", fake_presign_upload)
+    monkeypatch.setattr(
+        storage, "presign_download_internal", fake_presign_download_internal
+    )
+
+    slug = await _login(client)
+    item = (
+        await client.post(
+            f"/api/spaces/{slug}/items",
+            json={"item_type": "document", "data": {"title": "T"}},
+        )
+    ).json()
+    att = (
+        await client.post(
+            f"/api/items/{item['id']}/attachments",
+            json={"filename": "clean.pdf", "content_type": "application/pdf"},
+        )
+    ).json()["attachment"]
+
+    # Simulate a pre-existing database row containing an unsanitised filename.
+    async with db_engine.begin() as conn:
+        await conn.execute(
+            update(Attachment)
+            .where(Attachment.id == uuid.UUID(att["id"]))
+            .values(filename='../evil"\r\nX-Injected: 1; a.pdf')
+        )
+
+    class FakeUpstream:
+        status_code = 200
+
+        def __init__(self) -> None:
+            self.headers = {"content-length": "9"}
+
+        async def aiter_bytes(self):
+            yield b"%PDF-1.4\n"
+
+        async def aclose(self) -> None:
+            pass
+
+    class FakeHttpxClient:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def build_request(self, method: str, url: str) -> httpx.Request:
+            return httpx.Request(method, url)
+
+        async def send(self, req: httpx.Request, stream: bool = False) -> FakeUpstream:
+            return FakeUpstream()
+
+        async def aclose(self) -> None:
+            pass
+
+    monkeypatch.setattr(attachments_api.httpx, "AsyncClient", FakeHttpxClient)
+
+    r = await client.get(f"/api/attachments/{att['id']}/file")
+    assert r.status_code == 200, r.text
+    assert r.content == b"%PDF-1.4\n"
+    cd = r.headers["content-disposition"]
+    assert "\r" not in cd
+    assert "\n" not in cd
+    assert "\x00" not in cd
+    assert "/" not in cd
+    assert "\\" not in cd
+    assert cd.startswith('attachment; filename="')
+    assert cd.count('"') == 2
+    assert "filename*=UTF-8''" in cd
+    assert "x-injected" not in {k.lower() for k in r.headers}
+
+
+async def test_stream_attachment_handles_upstream_errors_and_closes_client(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from sqlalchemy import select
+
+    from shelf.api import attachments as attachments_api
+    from shelf.db import engine as db_engine
+    from shelf.models import AuditEvent
+
+    async def fake_presign_upload(key: str, **_: object) -> str:
+        return f"https://memory/upload/{key}?sig=stub"
+
+    async def fake_presign_download_internal(key: str, **_: object) -> str:
+        return f"https://storage.internal/{key}"
+
+    monkeypatch.setattr(storage, "presign_upload", fake_presign_upload)
+    monkeypatch.setattr(
+        storage, "presign_download_internal", fake_presign_download_internal
+    )
+
+    slug = await _login(client)
+    item = (
+        await client.post(
+            f"/api/spaces/{slug}/items",
+            json={"item_type": "document", "data": {"title": "T"}},
+        )
+    ).json()
+    att = (
+        await client.post(
+            f"/api/items/{item['id']}/attachments",
+            json={"filename": "doc.pdf", "content_type": "application/pdf"},
+        )
+    ).json()["attachment"]
+
+    async def download_audit_count() -> int:
+        async with db_engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    select(AuditEvent.id).where(
+                        AuditEvent.action == "attachment.download"
+                    )
+                )
+            ).all()
+            return len(rows)
+
+    # 1. Timeout, ConnectError -> 503; ReadError -> 502; client closed, no audit row.
+    cases: list[tuple[Exception, int]] = [
+        (httpx.TimeoutException("timed out"), 503),
+        (httpx.ConnectError("connection refused"), 503),
+        (httpx.ReadError("connection reset"), 502),
+    ]
+    for exc, expected_status in cases:
+        client_closes = 0
+
+        class FailingClient:
+            def __init__(self, **_: object) -> None:
+                pass
+
+            def build_request(self, method: str, url: str) -> httpx.Request:
+                return httpx.Request(method, url)
+
+            async def send(
+                self, req: httpx.Request, stream: bool = False, _exc: Exception = exc
+            ) -> object:
+                raise _exc
+
+            async def aclose(self) -> None:
+                nonlocal client_closes
+                client_closes += 1
+
+        monkeypatch.setattr(attachments_api.httpx, "AsyncClient", FailingClient)
+        r = await client.get(f"/api/attachments/{att['id']}/file")
+        assert r.status_code == expected_status, f"{exc!r}: got {r.status_code} {r.text}"
+        assert client_closes == 1, f"{exc!r}: expected 1 client.aclose(), got {client_closes}"
+        assert await download_audit_count() == 0
+
+    # 2. Non-200 status from storage -> 502; upstream and client both closed, no audit row.
+    upstream_closes = 0
+    client_closes = 0
+
+    class Non200Upstream:
+        status_code = 500
+
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+
+        async def aclose(self) -> None:
+            nonlocal upstream_closes
+            upstream_closes += 1
+
+    class Non200Client:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def build_request(self, method: str, url: str) -> httpx.Request:
+            return httpx.Request(method, url)
+
+        async def send(self, req: httpx.Request, stream: bool = False) -> Non200Upstream:
+            return Non200Upstream()
+
+        async def aclose(self) -> None:
+            nonlocal client_closes
+            client_closes += 1
+
+    monkeypatch.setattr(attachments_api.httpx, "AsyncClient", Non200Client)
+    r = await client.get(f"/api/attachments/{att['id']}/file")
+    assert r.status_code == 502
+    assert upstream_closes == 1
+    assert client_closes == 1
+    assert await download_audit_count() == 0
+
+    # 3. record_read failure closes upstream AND client (even if upstream.aclose raises).
+    upstream_closes = 0
+    client_closes = 0
+
+    class FailingCloseUpstream:
+        status_code = 200
+
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+
+        async def aclose(self) -> None:
+            nonlocal upstream_closes
+            upstream_closes += 1
+            raise RuntimeError("upstream close boom")
+
+    class OkSendClient:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def build_request(self, method: str, url: str) -> httpx.Request:
+            return httpx.Request(method, url)
+
+        async def send(
+            self, req: httpx.Request, stream: bool = False
+        ) -> FailingCloseUpstream:
+            return FailingCloseUpstream()
+
+        async def aclose(self) -> None:
+            nonlocal client_closes
+            client_closes += 1
+
+    async def failing_record_read(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("audit write failed")
+
+    monkeypatch.setattr(attachments_api.httpx, "AsyncClient", OkSendClient)
+    monkeypatch.setattr(attachments_api, "record_read", failing_record_read)
+    with pytest.raises(RuntimeError):
+        await client.get(f"/api/attachments/{att['id']}/file")
+    assert upstream_closes == 1
+    assert client_closes == 1
+
+
+def test_content_disposition_sanitises_edge_cases() -> None:
+    from shelf.services.filenames import content_disposition
+
+    for degenerate in ("", "   ", ".", "..", "\r\n", "\x00..\x00"):
+        cd = content_disposition(degenerate)
+        assert cd == 'attachment; filename="download"; filename*=UTF-8\'\'download'
+
+    unicode_cd = content_disposition("Årsrapport 2026 (v1).pdf")
+    assert unicode_cd == (
+        'attachment; filename="?rsrapport 2026 (v1).pdf"; '
+        "filename*=UTF-8''%C3%85rsrapport%202026%20%28v1%29.pdf"
+    )
+
+    tricky = content_disposition('a/b\\c"d;e\r\n\x00\x7f.pdf')
+    assert "\r" not in tricky
+    assert "\n" not in tricky
+    assert "\x00" not in tricky
+    assert "\x7f" not in tricky
+    assert "/" not in tricky
+    assert "\\" not in tricky
+    assert tricky.count('"') == 2
+    assert 'filename="a_b_c_d_e.pdf"' in tricky
+    assert "filename*=UTF-8''a_b_c%22d%3Be.pdf" in tricky
