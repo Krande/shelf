@@ -180,13 +180,14 @@ async def api_root() -> dict[str, str]:
 
 _frontend_dir = Path(settings.frontend_dir)
 if _frontend_dir.is_dir():
-    _assets_dir = _frontend_dir / "assets"
+    _frontend_root = _frontend_dir.resolve()
+    _assets_dir = _frontend_root / "assets"
     if _assets_dir.is_dir():
         app.mount(
             "/assets", StaticFiles(directory=_assets_dir), name="frontend-assets"
         )
 
-    _index = _frontend_dir / "index.html"
+    _index = _frontend_root / "index.html"
 
     # response_model=None — FastAPI otherwise tries to build a Pydantic
     # field from the union return type and chokes on FileResponse, which
@@ -199,8 +200,16 @@ if _frontend_dir.is_dir():
         # rather than silently fall through to index.html.
         if full_path.startswith(("api/", "auth/", "health", "readyz")):
             return JSONResponse({"detail": "Not Found"}, status_code=404)
-        # Pass static files (favicon, robots.txt, etc.) through if present.
-        candidate = _frontend_dir / full_path
-        if full_path and candidate.is_file():
-            return FileResponse(candidate)
+        # Pass static files (favicon, robots.txt, etc.) through if present,
+        # rejecting traversal segments, leading slashes, invalid paths, and
+        # symlinks that resolve outside the frontend root.
+        if full_path:
+            try:
+                candidate = (_frontend_root / full_path).resolve()
+            except (OSError, ValueError, RuntimeError):
+                return JSONResponse({"detail": "Not Found"}, status_code=404)
+            if not candidate.is_relative_to(_frontend_root):
+                return JSONResponse({"detail": "Not Found"}, status_code=404)
+            if candidate.is_file():
+                return FileResponse(candidate)
         return FileResponse(_index)
