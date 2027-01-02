@@ -20,14 +20,12 @@ Heuristics:
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import io
 import logging
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
-import obstore
 from sqlalchemy import case, delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -39,12 +37,13 @@ from ..models import (
     AttachmentProcessing,
     ExtractionStatus,
 )
-from ..services import conversion, queue, storage
+from ..services import conversion, queue
 from ..services.pdf_quality import (
     assess_outline_need,
     assess_text_quality,
     count_pypdf_outline,
 )
+from ._files import fetch_file, hash_object, scratch_dir
 from ._text import storable_text
 
 log = logging.getLogger("shelf.worker.extract")
@@ -100,9 +99,8 @@ async def extract_attachment(attachment_id: str | uuid.UUID) -> None:
             )
         ).scalar_one_or_none()
         source_key = latest_ocr or base_key
-        body = await _fetch_body(source_key)
 
-        # Backfill the content hash while the bytes are in hand — the
+        # Backfill the content hash while the bytes pass through — the
         # presigned upload paths never see them, so this is the only
         # place the server can compute one for its own account.
         #
@@ -111,17 +109,20 @@ async def extract_attachment(attachment_id: str | uuid.UUID) -> None:
         # the OCR'd derivation (or a converted upload's rendering)
         # whenever one exists. Hashing that would quietly redefine the
         # column the first time OCR ran.
-        if att.sha256 is None:
-            original = (
-                body
-                if source_key == att.storage_key
-                else await _fetch_body(att.storage_key)
-            )
-            att.sha256 = hashlib.sha256(original).hexdigest()
+        with scratch_dir() as tmp:
+            source = tmp / "source.pdf"
+            digest = await fetch_file(source_key, source)
+            sha256 = att.sha256
+            if sha256 is None:
+                sha256 = (
+                    digest
+                    if source_key == att.storage_key
+                    else await hash_object(att.storage_key)
+                )
 
-        # In a thread: a large PDF takes many seconds, and everything else
-        # in this process waits for the event loop meanwhile.
-        pages, toc_count = await asyncio.to_thread(_extract_pages_and_toc, body)
+            # In a thread: a large PDF takes many seconds, and everything
+            # else in this process waits for the event loop meanwhile.
+            pages, toc_count = await asyncio.to_thread(_extract_pages_and_toc, source)
         # `text_content` stays as the joined text — the search EXISTS
         # path against per-page rows is the live one, but the
         # extraction-status admin still reports `text_chars` and a few
@@ -129,6 +130,17 @@ async def extract_attachment(attachment_id: str | uuid.UUID) -> None:
         # read the concatenation directly.
         text = "\n".join(p[1] for p in pages if p[1]).strip()
         chars = len(text)
+
+        # Locked before its pages, as a delete does it (see
+        # ``services.storage``), so that the two can't deadlock.
+        if (
+            await db.scalar(
+                select(Attachment.id)
+                .where(Attachment.id == aid)
+                .with_for_update(key_share=True)
+            )
+        ) is None:
+            raise LookupError(f"attachment {aid} was deleted")
 
         # Replace any previous per-page rows for this attachment so a
         # rescan converges rather than appending. The cascade is the
@@ -150,6 +162,10 @@ async def extract_attachment(attachment_id: str | uuid.UUID) -> None:
                 )
             )
 
+        # The attachment row is written once, everything together. A second
+        # update in one transaction makes Postgres lock the item too, which
+        # a delete of the item holds while it waits for this row.
+        att.sha256 = sha256
         att.text_content = text or None
         att.text_chars = chars
         att.extracted_at = datetime.now(UTC)
@@ -272,13 +288,6 @@ async def mark_failed_terminal(attachment_id: str | uuid.UUID) -> None:
         await db.commit()
 
 
-async def _fetch_body(storage_key: str) -> bytes:
-    res = await obstore.get_async(storage.get_store(), storage_key)
-    buf = await res.bytes_async()
-    return bytes(buf)
-
-
-
 def _display_size(page: Any) -> tuple[float, float]:
     """The size a viewer will lay this page out at, in points.
 
@@ -303,8 +312,25 @@ def _display_size(page: Any) -> tuple[float, float]:
         width, height = height, width
     return width, height
 
+# Streams above this, which are scanned page images, are dropped from
+# pypdf's cache after each page. It reads them again should it need to.
+_CACHED_STREAM_BYTES = 1024 * 1024
+
+
+def _drop_large_streams(reader: Any) -> None:
+    from pypdf.generic import StreamObject
+
+    large = [
+        ref
+        for ref, obj in reader.resolved_objects.items()
+        if isinstance(obj, StreamObject) and len(obj._data) > _CACHED_STREAM_BYTES
+    ]
+    for ref in large:
+        del reader.resolved_objects[ref]
+
+
 def _extract_pages_and_toc(
-    body: bytes,
+    path: Path,
 ) -> tuple[list[tuple[int, str, float | None, float | None]], int]:
     """Return ``([(page_number, text, width_pts, height_pts), …], toc_entry_count)``.
 
@@ -326,33 +352,36 @@ def _extract_pages_and_toc(
     from pypdf import PdfReader
     from pypdf.errors import PdfReadError
 
-    try:
-        reader = PdfReader(io.BytesIO(body), strict=False)
-    except PdfReadError as e:
-        raise RuntimeError(f"pdf parse error: {e}") from e
-
-    out: list[tuple[int, str, float | None, float | None]] = []
-    for idx, page in enumerate(reader.pages, start=1):
+    # An open file: given a path, pypdf reads all of it into memory.
+    with open(path, "rb") as file:
         try:
-            t = page.extract_text() or ""
-        except Exception:
-            log.exception("page %d extract failed", idx)
-            t = ""
-        # pypdf passes on what a font's character map says, NUL and
-        # half surrogate pairs included. Clean up rather than fail the
-        # whole document.
-        t = storable_text(t)
-        try:
-            width, height = _display_size(page)
-        except Exception:
-            log.exception("page %d size read failed", idx)
-            width = None
-            height = None
-        out.append((idx, t.strip(), width, height))
+            reader = PdfReader(file, strict=False)
+        except PdfReadError as e:
+            raise RuntimeError(f"pdf parse error: {e}") from e
 
-    try:
-        toc_count = count_pypdf_outline(reader.outline)
-    except Exception:
-        log.exception("outline read failed")
-        toc_count = 0
-    return out, toc_count
+        out: list[tuple[int, str, float | None, float | None]] = []
+        for idx, page in enumerate(reader.pages, start=1):
+            try:
+                t = page.extract_text() or ""
+            except Exception:
+                log.exception("page %d extract failed", idx)
+                t = ""
+            # pypdf passes on what a font's character map says, NUL and
+            # half surrogate pairs included. Clean up rather than fail the
+            # whole document.
+            t = storable_text(t)
+            try:
+                width, height = _display_size(page)
+            except Exception:
+                log.exception("page %d size read failed", idx)
+                width = None
+                height = None
+            out.append((idx, t.strip(), width, height))
+            _drop_large_streams(reader)
+
+        try:
+            toc_count = count_pypdf_outline(reader.outline)
+        except Exception:
+            log.exception("outline read failed")
+            toc_count = 0
+        return out, toc_count

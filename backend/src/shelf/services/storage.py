@@ -415,6 +415,23 @@ def derived_key(storage_key: str, kind: str) -> str:
     return f"{derived_prefix(storage_key)}{kind}-{suffix}.pdf"
 
 
+async def _lock_attachments(db: AsyncSession, ids: list[uuid.UUID]) -> None:
+    """Lock the rows for deletion: until the caller commits, no job can add
+    a derivation, and any that was being added is committed by now.
+
+    The attachment comes before its processing row for everyone who locks
+    both (``services.processing_state``, extraction, a restore), and this
+    lock conflicts with each of theirs. So a delete waits here for them
+    and then has the processing row to itself.
+    """
+    await db.execute(
+        select(Attachment.id)
+        .where(Attachment.id.in_(ids))
+        .order_by(Attachment.id)
+        .with_for_update()
+    )
+
+
 async def attachment_blob_keys(
     db: AsyncSession, attachment_ids: Collection[uuid.UUID]
 ) -> list[str]:
@@ -422,13 +439,15 @@ async def attachment_blob_keys(
 
     That is each attachment's live blob, its ``.original`` snapshot (listed
     whether or not one was ever made; deleting a missing key is harmless)
-    and every derivation's key. Must run before the rows are deleted: the
-    derivation rows cascade with their attachment, and with them the only
-    record of where the derived PDFs live.
+    and every derivation's key. Must run before the rows are deleted, in
+    the transaction that deletes them: the derivation rows cascade with
+    their attachment, and with them the only record of where the derived
+    PDFs live. The rows are locked first, so that none is added unseen.
     """
     ids = list(attachment_ids)
     if not ids:
         return []
+    await _lock_attachments(db, ids)
     live = (
         await db.execute(
             select(Attachment.storage_key).where(Attachment.id.in_(ids))
@@ -461,6 +480,15 @@ async def delete_objects(keys: Collection[str]) -> None:
             await delete_object(key)
         except Exception as exc:
             log.warning("storage: could not delete %s: %s", key, exc)
+
+
+async def discard_objects(keys: Collection[str]) -> None:
+    """``delete_objects`` on the way out of a failed or cancelled step,
+    which must not hang on a store that doesn't answer."""
+    try:
+        await asyncio.wait_for(delete_objects(keys), LOOKUP_TIMEOUT_SECONDS)
+    except TimeoutError:
+        log.warning("storage: gave up deleting %s", ", ".join(keys))
 
 
 @asynccontextmanager
@@ -523,6 +551,7 @@ __all__ = [
     "delete_objects",
     "derived_key",
     "derived_prefix",
+    "discard_objects",
     "get_store",
     "head_object",
     "list_objects",

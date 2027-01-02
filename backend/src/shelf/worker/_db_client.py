@@ -26,6 +26,7 @@ in-cluster only and don't need brokering.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from dataclasses import dataclass
@@ -132,8 +133,13 @@ class WorkerDB(Protocol):
     ) -> DerivationDTO | None:
         """Append a derivation row pointing at a freshly-written
         derived PDF. Returns the row so the caller can log it, or None
-        when the job was cancelled or its parent deleted meanwhile: no
-        row was added, and the caller deletes the object."""
+        when the job was cancelled, or its parent or attachment deleted,
+        meanwhile: no row was added.
+
+        The object is this method's from here on. It is deleted when it
+        is certain that no row names it: none was added, or the
+        attachment is gone. After a commit or a request whose outcome is
+        unknown it stays, since a row may name it."""
         ...
 
     async def latest_derivation(
@@ -154,6 +160,29 @@ class WorkerDB(Protocol):
         switched off). The report is already scrubbed and fingerprinted
         here; the receiving side scrubs it again against the document."""
         ...
+
+
+async def _discard(storage_key: str) -> None:
+    from ..services import storage
+
+    await storage.discard_objects([storage_key])
+
+
+async def _discard_if_gone(db: WorkerDB, aid: uuid.UUID, storage_key: str) -> None:
+    """After an unknown outcome: a deleted attachment has no rows and can't
+    get any, so the object can go. Otherwise, and without an answer, it
+    stays; ``scripts.storage_report`` finds what is left over."""
+    from ..services import storage
+
+    try:
+        found = await asyncio.wait_for(
+            db.get_attachment(aid), storage.LOOKUP_TIMEOUT_SECONDS
+        )
+        gone = found is None
+    except Exception:
+        return
+    if gone:
+        await _discard(storage_key)
 
 
 async def pdf_base_key(db: WorkerDB, att: AttachmentDTO) -> str | None:
@@ -261,6 +290,7 @@ class SqlBackend:
         from ..services import processing_state
 
         now = _dt.now(UTC)
+        committing = False
         row = AttachmentDerivation(
             attachment_id=aid,
             kind=kind,
@@ -269,14 +299,27 @@ class SqlBackend:
             engine=engine,
             created_at=now,
         )
-        async with session_factory() as db:
-            if not await processing_state.may_store_copy(
-                db, aid, kind, parent_storage_key
-            ):
-                return None
-            db.add(row)
-            await db.commit()
-            await db.refresh(row)
+        try:
+            async with session_factory() as db:
+                allowed = await processing_state.may_store_copy(
+                    db, aid, kind, parent_storage_key
+                )
+                if allowed:
+                    db.add(row)
+                    # What the database refuses, it refuses here.
+                    await db.flush()
+                    committing = True
+                    await db.commit()
+                    await db.refresh(row)
+        except BaseException:  # a cancelled task too
+            if committing:
+                await _discard_if_gone(self, aid, storage_key)
+            else:
+                await _discard(storage_key)
+            raise
+        if not allowed:
+            await _discard(storage_key)
+            return None
         return DerivationDTO(
             id=row.id,
             attachment_id=row.attachment_id,
@@ -426,19 +469,32 @@ class HttpBackend:
     ) -> DerivationDTO | None:
         import httpx
 
-        async with httpx.AsyncClient(timeout=self._timeout) as c:
-            r = await c.post(
-                f"{self._base}/api/v1/worker/derivations/{aid}",
-                headers=self._headers,
-                json={
-                    "kind": kind,
-                    "storage_key": storage_key,
-                    "parent_storage_key": parent_storage_key,
-                    "engine": engine,
-                },
-            )
-        if r.status_code == 409:
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout) as c:
+                r = await c.post(
+                    f"{self._base}/api/v1/worker/derivations/{aid}",
+                    headers=self._headers,
+                    json={
+                        "kind": kind,
+                        "storage_key": storage_key,
+                        "parent_storage_key": parent_storage_key,
+                        "engine": engine,
+                    },
+                )
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            await _discard(storage_key)  # never sent
+            raise
+        except BaseException:
+            await _discard_if_gone(self, aid, storage_key)
+            raise
+        # 404: the attachment is gone. 409: see ``create_derivation``.
+        if r.status_code in (404, 409):
+            await _discard(storage_key)
             return None
+        if r.is_client_error:  # refused, so nothing was written
+            await _discard(storage_key)
+        elif not r.is_success:  # may come from a proxy, after the commit
+            await _discard_if_gone(self, aid, storage_key)
         r.raise_for_status()
         return _derivation_from_json(r.json())
 

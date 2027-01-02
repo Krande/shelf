@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import uuid
+from pathlib import Path
 from typing import Any
 
 import obstore
@@ -178,9 +179,9 @@ async def test_convert_roundtrip_then_extract(
     rendered = _build_pdf("Quarterly report rendered from Word " * 4)
     seen: list[tuple[str, str | None]] = []
 
-    async def fake_office(body: bytes, filename: str, ct: str | None) -> bytes:
+    async def fake_office(source: Path, target: Path, filename: str, ct: str | None) -> None:
         seen.append((filename, ct))
-        return rendered
+        target.write_bytes(rendered)  # noqa: ASYNC240
 
     monkeypatch.setattr(convert_mod, "_office_to_pdf", fake_office)
 
@@ -305,8 +306,8 @@ async def test_download_button_returns_the_upload(
     from shelf.worker import convert as convert_mod
     from tests.test_extraction import _build_pdf
 
-    async def fake_office(*_: object) -> bytes:
-        return _build_pdf("x")
+    async def fake_office(_source: Path, target: Path, *_: object) -> None:
+        target.write_bytes(_build_pdf("x"))  # noqa: ASYNC240
 
     monkeypatch.setattr(convert_mod, "_office_to_pdf", fake_office)
     seen: list[str] = []
@@ -343,7 +344,7 @@ async def test_failure_keeps_reason_and_terminal_marks_failed(
     from shelf.models import Attachment, AttachmentProcessing
     from shelf.worker import convert as convert_mod
 
-    async def broken(*_: object) -> bytes:
+    async def broken(*_: object) -> None:
         raise RuntimeError("gotenberg 400: file is password-protected")
 
     monkeypatch.setattr(convert_mod, "_office_to_pdf", broken)
