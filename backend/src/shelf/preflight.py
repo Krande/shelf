@@ -359,6 +359,11 @@ async def check_session_secret() -> str:
     )
 
 
+# Overall budget for one /readyz probe across every readiness check, so a
+# hung database or object-store connection fails fast with 503 instead of
+# stalling the probe indefinitely.
+READINESS_TIMEOUT_SECONDS = 5.0
+
 # Cheap and side-effect-free enough to re-run on every readiness probe.
 READINESS_CHECKS: tuple[tuple[str, Check], ...] = (
     ("database", check_database),
@@ -397,20 +402,32 @@ async def run_startup_checks() -> list[CheckResult]:
     return results
 
 
-async def run_readiness_checks() -> list[CheckResult]:
+async def run_readiness_checks(
+    timeout: float | None = None,  # noqa: ASYNC109
+) -> list[CheckResult]:
     """Run the cheap subset once, without retries, for the readiness probe."""
-    results = []
-    for name, check in READINESS_CHECKS:
-        try:
-            results.append(CheckResult(name=name, detail=await check()))
-        except PreflightError:
-            raise
-        except Exception as exc:
-            raise PreflightError(f"{name}: {exc}") from exc
+    deadline = READINESS_TIMEOUT_SECONDS if timeout is None else timeout
+    results: list[CheckResult] = []
+    current = "readiness"
+    try:
+        async with asyncio.timeout(deadline) as cm:
+            for name, check in READINESS_CHECKS:
+                current = name
+                try:
+                    results.append(CheckResult(name=name, detail=await check()))
+                except PreflightError:
+                    raise
+                except Exception as exc:
+                    if isinstance(exc, TimeoutError) and cm.expired():
+                        raise
+                    raise PreflightError(f"{name}: {exc}") from exc
+    except TimeoutError as exc:
+        raise PreflightError(f"{current}: timed out after {deadline:g}s") from exc
     return results
 
 
 __all__ = [
+    "READINESS_TIMEOUT_SECONDS",
     "CheckResult",
     "PreflightError",
     "run_readiness_checks",
